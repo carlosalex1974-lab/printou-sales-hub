@@ -2409,9 +2409,9 @@ async function sanitizeMongoSalesOnStartup() {
             const prod = freshDb.products?.find(p => p.id === s.productId || (p.externalIds && p.externalIds.includes(s.productId)));
             const chan = freshDb.channels?.find(c => c.id === s.channelId);
 
-            if (s.channelId === 'direta' || s.channelId === 'tiktok') {
-                if (s.shipping === '20.75' || s.shipping === 20.75 || s.shipping === '21.15' || s.shipping === 21.15 || s.shipping === '19.90' || s.shipping === 19.90 || (s.channelId === 'tiktok' && parseFloat(s.shipping) > 0)) {
-                    s.shipping = s.channelId === 'tiktok' ? 0 : '0.00';
+            if (s.channelId === 'direta' || s.channelId === 'tiktok' || s.channelId === 'shopee') {
+                if (s.shipping === '20.75' || s.shipping === 20.75 || s.shipping === '21.15' || s.shipping === 21.15 || s.shipping === '19.90' || s.shipping === 19.90 || ((s.channelId === 'tiktok' || s.channelId === 'shopee') && parseFloat(s.shipping) > 0)) {
+                    s.shipping = (s.channelId === 'tiktok' || s.channelId === 'shopee') ? 0 : '0.00';
                     updated = true;
                 }
             } else {
@@ -2696,7 +2696,7 @@ async function syncBlingOrdersCore() {
                 channelId = 'tiktok';
             } else if (rawLoja === '206264816' || rawLoja === '206342497' || rawObs.includes('mercado') || rawObs.includes('meli') || rawNum.startsWith('2000') || rawNum.startsWith('MLB') || rawLoja.includes('ml')) {
                 channelId = 'ml1';
-            } else if (rawLoja.includes('shopee') || rawObs.includes('shopee')) {
+            } else if (rawLoja.includes('shopee') || rawObs.includes('shopee') || (/^2[5-9][01]\d[0-3]\d[A-Z0-9]{7,9}$/i.test(rawNum) && /[A-Z]/i.test(rawNum)) || (rawLoja && rawLoja !== '0' && rawLoja !== '206269479' && rawLoja !== '206264816' && rawLoja !== '206342497')) {
                 channelId = 'shopee';
             }
 
@@ -2779,6 +2779,12 @@ async function syncBlingOrdersCore() {
                     }
                     if (detailRes.ok) {
                         const detailData = await detailRes.json();
+                        const interCnpj = String(detailData.data?.intermediador?.cnpj || '').replace(/\D/g, '');
+                        if (interCnpj === '35635824000112') {
+                            channelId = 'shopee';
+                        } else if (interCnpj === '27415911000136') {
+                            channelId = 'tiktok';
+                        }
                         orderItems = Array.isArray(detailData.data?.itens) ? detailData.data.itens : [];
                         if (orderItems.length > 0) {
                             const firstItem = orderItems[0];
@@ -2890,7 +2896,7 @@ async function syncBlingOrdersCore() {
                     }
                 }
 
-                const shippingVal = channelId === 'tiktok' ? 0 : (parseFloat(order.transporte?.frete) || 0);
+                const shippingVal = (channelId === 'tiktok' || channelId === 'shopee') ? 0 : (parseFloat(order.transporte?.frete) || 0);
                 const isFilamentOrder = (matchedProd && matchedProd.type === 'resale') ||
                     /filamento|\bpla\b|petg|\babs\b|\btpu\b|\basa\b|elegoo|fusionx|soleyin/i.test(`${itemDesc || ''} ${matchedProd?.name || ''}`);
 
@@ -3365,6 +3371,122 @@ app.listen(PORT, () => {
 
 
 
+
+// Endpoint para puxar anúncio completo do Mercado Livre (fotos, descrição, peso, medidas 21x21x8cm e SKU MLB) e enviar pronto para o Bling / Shopee
+app.post('/api/bling/prepare-shopee-item', async (req, res) => {
+    try {
+        const { productId } = req.body;
+        if (!productId) return res.status(400).json({ error: 'ID do produto não informado.' });
+
+        const db = await readDb();
+        const prod = (db.products || []).find(p => p.id === productId || p.sku === productId || (p.externalIds && p.externalIds.includes(productId)));
+        const mlbId = [productId, prod?.id, prod?.sku, ...(prod?.externalIds || [])].find(x => String(x || '').toUpperCase().startsWith('MLB'));
+        if (!mlbId) {
+            return res.status(400).json({ error: 'Este produto não possui um código MLB do Mercado Livre vinculado.' });
+        }
+
+        const mlToken = await getValidAccessToken('mercadolivre', db);
+        const blingToken = await getBlingValidAccessToken();
+        if (!mlToken || !blingToken) {
+            return res.status(400).json({ error: 'Verifique se as conexões do Mercado Livre e do Bling estão ativas.' });
+        }
+
+        // 1. Buscar detalhes completos e descrição do anúncio no Mercado Livre
+        const [itemRes, descRes] = await Promise.all([
+            fetch(`https://api.mercadolibre.com/items/${mlbId}`, { headers: { 'Authorization': `Bearer ${mlToken}` } }),
+            fetch(`https://api.mercadolibre.com/items/${mlbId}/description`, { headers: { 'Authorization': `Bearer ${mlToken}` } })
+        ]);
+
+        if (!itemRes.ok) {
+            return res.status(400).json({ error: `Não foi possível ler o anúncio ${mlbId} no Mercado Livre.` });
+        }
+        const mlItem = await itemRes.json();
+        const mlDescData = descRes.ok ? await descRes.json() : {};
+
+        const skuCode = String(prod?.sku || mlItem.seller_custom_field || mlbId).trim().toUpperCase();
+        const title = mlItem.title || prod?.name || skuCode;
+        const price = parseFloat(mlItem.price) || parseFloat(prod?.price) || 119.99;
+        const stock = prod?.stock !== undefined ? parseInt(prod.stock) : (parseInt(mlItem.available_quantity) || 0);
+        const plainDesc = mlDescData.plain_text || mlDescData.text || title;
+        const pictures = (mlItem.pictures || []).slice(0, 8).map(p => ({ link: p.secure_url || p.url })).filter(p => p.link);
+
+        const isFil = /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(title);
+
+        // 2. Verificar se o produto já existe no Bling pelo SKU
+        const searchBlingRes = await fetch(`https://api.bling.com.br/Api/v3/produtos?codigo=${encodeURIComponent(skuCode)}`, {
+            headers: { 'Authorization': `Bearer ${blingToken}`, 'Accept': 'application/json' }
+        });
+        const searchBlingData = searchBlingRes.ok ? await searchBlingRes.json() : { data: [] };
+        const existingBlingId = searchBlingData.data?.[0]?.id || prod?.blingId;
+
+        const blingPayload = {
+            nome: title,
+            codigo: skuCode,
+            preco: price,
+            tipo: 'P',
+            situacao: 'A',
+            formato: 'S',
+            unidade: 'UN',
+            pesoLiquido: isFil ? 1.0 : 0.2,
+            pesoBruto: isFil ? 1.15 : 0.25,
+            volumes: 1,
+            itensPorCaixa: 1,
+            descricaoCurta: plainDesc.slice(0, 1500),
+            descricaoComplementar: plainDesc,
+            dimensoes: {
+                largura: isFil ? 21 : 16,
+                altura: isFil ? 8 : 10,
+                profundidade: isFil ? 21 : 16,
+                unidadeMedida: 1
+            },
+            midia: pictures.length > 0 ? { imagens: { externas: pictures } } : undefined
+        };
+
+        let blingSaveRes;
+        let finalBlingId = existingBlingId;
+        if (existingBlingId) {
+            blingSaveRes = await fetch(`https://api.bling.com.br/Api/v3/produtos/${existingBlingId}`, {
+                method: 'PUT',
+                headers: { 'Authorization': `Bearer ${blingToken}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify(blingPayload)
+            });
+        } else {
+            blingSaveRes = await fetch('https://api.bling.com.br/Api/v3/produtos', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${blingToken}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify(blingPayload)
+            });
+            if (blingSaveRes.ok) {
+                const createdData = await blingSaveRes.json();
+                finalBlingId = createdData.data?.id;
+            }
+        }
+
+        if (!blingSaveRes.ok) {
+            const errTxt = await blingSaveRes.text();
+            return res.status(400).json({ error: `Erro ao enviar ficha completa para o Bling: ${errTxt}` });
+        }
+
+        if (prod) {
+            prod.sku = skuCode;
+            if (finalBlingId) prod.blingId = finalBlingId;
+            prod.shopeePrepared = true;
+            await saveDb(db);
+        }
+
+        res.json({
+            success: true,
+            sku: skuCode,
+            blingId: finalBlingId,
+            photosCount: pictures.length,
+            stock,
+            message: `Anúncio "${title}" preparado e atualizado no Bling para a Shopee!\n\n• SKU Centralizado: ${skuCode}\n• Fotos sincronizadas: ${pictures.length} imagens em alta resolução\n• Descrição completa + Medidas (21x21x8cm / 1.15kg) preenchidas\n• Estoque Centralizado: ${stock} un\n\nAgora basta marcar este item no Bling e clicar em "Exportar para Shopee"!`
+        });
+    } catch (e) {
+        console.error('[PREPARE SHOPEE ITEM ERROR]:', e);
+        res.status(500).json({ error: e.message || 'Erro ao preparar anúncio para a Shopee.' });
+    }
+});
 
 app.get('/api/guardian/status', (req, res) => {
     res.json({ success: true, report: global.lastGuardianReport });

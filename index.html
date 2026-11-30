@@ -1080,7 +1080,8 @@
                 const affiliateFee = hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0;
                 const platformFee = fee;
                 fee = platformFee + affiliateFee;
-                if (sale.channelId === 'direta' || isTiktok) {
+                const isShopee = sale.channelId === 'shopee' || (chan && chan.name && chan.name.toLowerCase().includes('shopee'));
+                if (sale.channelId === 'direta' || isTiktok || isShopee) {
                     // Venda Direta / Pix / TikTok Shop: Usa estritamente o frete informado na venda (padrão R$ 0,00)
                     shipping = (sale.shipping !== undefined && sale.shipping !== null && sale.shipping !== '' && !isNaN(parseFloat(sale.shipping)))
                         ? parseFloat(sale.shipping)
@@ -7054,6 +7055,29 @@
             }, [products, search, filterType, filterLowStock]);
 
             const [syncingBling, setSyncingBling] = useState(false);
+            const [preparingShopeeId, setPreparingShopeeId] = useState(null);
+
+            const handlePrepareShopee = async (prod) => {
+                try {
+                    setPreparingShopeeId(prod.id);
+                    const res = await fetch('/api/bling/prepare-shopee-item', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ productId: prod.id })
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.success) {
+                        alert('✅ ' + data.message);
+                        setProducts(prev => prev.map(p => p.id === prod.id ? { ...p, shopeePrepared: true } : p));
+                    } else {
+                        alert('Aviso: ' + (data.error || 'Falha ao enviar anúncio para o Bling/Shopee.'));
+                    }
+                } catch (err) {
+                    alert('Erro de comunicação ao preparar anúncio para a Shopee.');
+                } finally {
+                    setPreparingShopeeId(null);
+                }
+            };
 
             const handleSyncBlingCatalog = async () => {
                 try {
@@ -7420,7 +7444,18 @@
                                                             className="w-16 bg-[#16161A] border border-white/10 text-white rounded-lg p-1.5 text-center text-xs font-extrabold focus:outline-none focus:border-brand-orange"
                                                         />
                                                     </td>
-                                                    <td className="py-4 px-6 text-right space-x-2">
+                                                    <td className="py-4 px-6 text-right space-x-2 whitespace-nowrap">
+                                                        {String(prod.id || '').startsWith('MLB') && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handlePrepareShopee(prod)}
+                                                                disabled={preparingShopeeId === prod.id}
+                                                                className={`border font-extrabold text-[10px] uppercase tracking-wider py-1.5 px-3 rounded-lg transition-all ${prod.shopeePrepared ? 'bg-orange-500/20 border-orange-500/40 text-orange-300 hover:bg-orange-500/30' : 'bg-orange-500/10 border-orange-500/30 hover:bg-orange-500/25 text-orange-400'}`}
+                                                                title="Puxar fotos, descrição completa, medidas (21x21x8cm / 1.15kg) e SKU do Mercado Livre e deixar pronto no Bling para exportar para a Shopee"
+                                                            >
+                                                                {preparingShopeeId === prod.id ? '⏳ Enviando...' : (prod.shopeePrepared ? '🛍️ Shopee OK' : '🛍️ Subir p/ Shopee')}
+                                                            </button>
+                                                        )}
                                                         <button 
                                                             onClick={() => handleStartEdit(prod)}
                                                             className="bg-white/5 border border-white/10 hover:bg-white/10 text-white font-extrabold text-[10px] uppercase tracking-wider py-1.5 px-3 rounded-lg transition-all"
