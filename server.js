@@ -2746,7 +2746,7 @@ async function syncBlingOrdersCore() {
                 channelId = 'tiktok';
             } else if (rawLoja === '206264816' || rawLoja === '206342497' || rawObs.includes('mercado') || rawObs.includes('meli') || rawNum.startsWith('2000') || rawNum.startsWith('MLB') || rawLoja.includes('ml')) {
                 channelId = 'ml1';
-            } else if (rawLoja.includes('shopee') || rawObs.includes('shopee') || (/^2[5-9][01]\d[0-3]\d[A-Z0-9]{7,9}$/i.test(rawNum) && /[A-Z]/i.test(rawNum)) || (rawLoja && rawLoja !== '0' && rawLoja !== '206269479' && rawLoja !== '206264816' && rawLoja !== '206342497')) {
+            } else if (rawLoja === '206385014' || rawLoja.includes('shopee') || rawObs.includes('shopee') || (/^2[5-9][01]\d[0-3]\d[A-Z0-9]{7,9}$/i.test(rawNum) && /[A-Z]/i.test(rawNum)) || (rawLoja && rawLoja !== '0' && rawLoja !== '206269479' && rawLoja !== '206264816' && rawLoja !== '206342497')) {
                 channelId = 'shopee';
             }
 
