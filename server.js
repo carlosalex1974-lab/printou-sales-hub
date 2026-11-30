@@ -3464,6 +3464,14 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
         }).filter(p => p.link);
 
         const isFil = /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(title);
+        const tl = String(title || '').toLowerCase();
+        const detectedBrand = tl.includes('elegoo') ? 'Elegoo'
+            : (tl.includes('fusionx') || tl.includes('fusion x')) ? 'FusionX'
+            : (tl.includes('bambu lab') || tl.includes('bamboo lab')) ? 'Bambu Lab'
+            : (tl.includes('creality') || tl.includes('soleyin')) ? 'Creality'
+            : (tl.includes('polymaker') || tl.includes('panchroma')) ? 'Polymaker'
+            : tl.includes('sunlu') ? 'Sunlu'
+            : 'Printou 3D';
 
         // 2. Verificar se o produto já existe no Bling pelo SKU
         const searchBlingRes = await fetch(`https://api.bling.com.br/Api/v3/produtos?codigo=${encodeURIComponent(skuCode)}`, {
@@ -3480,13 +3488,14 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             situacao: 'A',
             formato: 'S',
             unidade: 'UN',
+            marca: detectedBrand,
             pesoLiquido: isFil ? 1.0 : 0.2,
             pesoBruto: isFil ? 1.15 : 0.25,
             volumes: 1,
             itensPorCaixa: 1,
             descricaoCurta: plainDesc.slice(0, 1500),
             descricaoComplementar: plainDesc,
-            categoria: { id: 14310969 },
+            categoria: { id: 14323555 },
             dimensoes: {
                 largura: isFil ? 21 : 16,
                 altura: isFil ? 8 : 10,
