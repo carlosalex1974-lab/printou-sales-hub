@@ -3458,7 +3458,10 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
         const price = parseFloat(mlItem.price) || parseFloat(prod?.price) || 119.99;
         const stock = prod?.stock !== undefined ? parseInt(prod.stock) : (parseInt(mlItem.available_quantity) || 0);
         const plainDesc = mlDescData.plain_text || mlDescData.text || title;
-        const pictures = (mlItem.pictures || []).slice(0, 8).map(p => ({ link: p.secure_url || p.url })).filter(p => p.link);
+        const pictures = (mlItem.pictures || []).slice(0, 8).map(p => {
+            const rawUrl = p.secure_url || p.url || '';
+            return { link: rawUrl.replace(/\.webp$/i, '.jpg') };
+        }).filter(p => p.link);
 
         const isFil = /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(title);
 
@@ -3483,13 +3486,14 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             itensPorCaixa: 1,
             descricaoCurta: plainDesc.slice(0, 1500),
             descricaoComplementar: plainDesc,
+            categoria: { id: 14310969 },
             dimensoes: {
                 largura: isFil ? 21 : 16,
                 altura: isFil ? 8 : 10,
                 profundidade: isFil ? 21 : 16,
                 unidadeMedida: 1
             },
-            midia: pictures.length > 0 ? { imagens: { externas: pictures } } : undefined
+            midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined
         };
 
         let blingSaveRes;
