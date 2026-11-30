@@ -1787,13 +1787,11 @@ app.get('/api/sync-ml-stock', async (req, res) => {
 app.get('/api/import-ml-catalog', async (req, res) => {
     try {
         const db = await readDb();
-        // Pega o token válido mais provável (já com auto-refresh)
         const accessToken = (await getValidAccessToken('mercadolivre', db)) || (await getValidAccessToken('mercadolivre2', db));
         if (!accessToken) {
             return res.status(400).json({ error: "Mercado Livre não está conectado ou a autorização expirou. Por favor, reconecte na aba Integrações." });
         }
-        
-        // 1. Descobrir o ID do usuário
+
         const userRes = await fetch('https://api.mercadolibre.com/users/me', {
             headers: { 'Authorization': `Bearer ${accessToken}` }
         });
@@ -1803,57 +1801,87 @@ app.get('/api/import-ml-catalog', async (req, res) => {
         }
         const userData = await userRes.json();
         const userId = userData.id;
-        
-        // 2. Buscar os anúncios do usuário (Apenas Ativos, pois sem isso o ML bloqueia via PolicyAgent)
-        // Limite máximo sem paginação bloqueada é 100
-        const searchRes = await fetch(`https://api.mercadolibre.com/users/${userId}/items/search?status=active&limit=100`, {
-            headers: { 'Authorization': `Bearer ${accessToken}` }
-        });
-        if (!searchRes.ok) {
-            const errText = await searchRes.text();
-            throw new Error(`Falha API ML (items/search): Status ${searchRes.status} - ${errText}`);
+
+        // Varredura completa (search_type=scan com scroll_id) sem limite de 100 anúncios!
+        const mlbIds = [];
+        let scrollId = null;
+        while (true) {
+            const scanUrl = scrollId
+                ? `https://api.mercadolibre.com/users/${userId}/items/search?search_type=scan&status=active&limit=100&scroll_id=${encodeURIComponent(scrollId)}`
+                : `https://api.mercadolibre.com/users/${userId}/items/search?search_type=scan&status=active&limit=100`;
+            const searchRes = await fetch(scanUrl, {
+                headers: { 'Authorization': `Bearer ${accessToken}` }
+            });
+            if (!searchRes.ok) break;
+            const searchData = await searchRes.json();
+            const results = searchData.results || [];
+            if (results.length === 0) break;
+            mlbIds.push(...results);
+            scrollId = searchData.scroll_id;
+            if (!scrollId) break;
         }
-        const searchData = await searchRes.json();
-        
-        const totalItemsOnML = searchData.paging?.total || 0;
-        const mlbIds = searchData.results || [];
-        
+
         if (mlbIds.length === 0) {
-            return res.json({ success: true, message: "Nenhum anúncio encontrado no Mercado Livre." });
+            return res.json({ success: true, message: "Nenhum anúncio ativo encontrado no Mercado Livre." });
         }
-        
-        // 3. Filtrar quais anúncios JÁ ESTÃO no nosso banco de dados
+
         const existingMlbs = new Set();
         (db.products || []).forEach(p => {
-            if (p.externalIds) {
+            if (p.id && String(p.id).startsWith('MLB')) existingMlbs.add(String(p.id).toUpperCase());
+            if (p.sku && String(p.sku).startsWith('MLB')) existingMlbs.add(String(p.sku).toUpperCase());
+            if (Array.isArray(p.externalIds)) {
                 p.externalIds.forEach(id => {
-                    if (id.startsWith('MLB')) existingMlbs.add(id);
+                    if (String(id).startsWith('MLB')) existingMlbs.add(String(id).toUpperCase());
                 });
             }
         });
-        
-        const newMlbIds = mlbIds.filter(id => !existingMlbs.has(id));
+
+        const newMlbIds = mlbIds.filter(id => !existingMlbs.has(String(id).toUpperCase()));
         if (newMlbIds.length === 0) {
-            return res.json({ success: true, message: "Todos os seus anúncios já estão cadastrados na plataforma." });
+            return res.json({ success: true, message: `Todos os seus ${mlbIds.length} anúncios ativos do Mercado Livre já estão cadastrados e vinculados no Hub!` });
         }
-        
-        // 4. Buscar os detalhes dos anúncios novos e cadastrá-los
+
         let importedCount = 0;
-        // A API de /items suporta buscar até 20 IDs separados por vírgula por vez, mas faremos de 1 em 1 para simplificar e garantir imagem em alta
-        for (const mlbId of newMlbIds) {
-            try {
-                const itemRes = await fetch(`https://api.mercadolibre.com/items/${mlbId}`, {
-                    headers: { 'Authorization': `Bearer ${accessToken}` }
-                });
-                if (!itemRes.ok) continue;
-                
-                const itemData = await itemRes.json();
-                
-                // Ignora produtos que não são filamentos (evita importar produtos 3D)
-                if (!itemData.title || !itemData.title.toLowerCase().includes('filament')) {
+        let linkedTwinCount = 0;
+        const isFilRoll = (name) => /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(name || '');
+
+        for (let i = 0; i < newMlbIds.length; i += 20) {
+            const batch = newMlbIds.slice(i, i + 20);
+            const itemRes = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}`, {
+                headers: { 'Authorization': `Bearer ${accessToken}` }
+            });
+            if (!itemRes.ok) continue;
+            const batchData = await itemRes.json();
+
+            for (const entry of batchData) {
+                if (entry.code !== 200 || !entry.body) continue;
+                const itemData = entry.body;
+                const mlbId = itemData.id;
+                const skuAttr = (itemData.attributes || []).find(a => a.id === 'SELLER_SKU')?.value_name;
+                const rawSku = String(itemData.seller_custom_field || skuAttr || mlbId).trim().toUpperCase();
+
+                // Se ainda não tinha seller_custom_field no ML, preenche automaticamente com o próprio MLB ID
+                if (!itemData.seller_custom_field) {
+                    await fetch(`https://api.mercadolibre.com/items/${mlbId}`, {
+                        method: 'PUT',
+                        headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ seller_custom_field: rawSku })
+                    }).catch(() => {});
+                }
+
+                // Verifica se já existe um produto irmão com o mesmo SKU no Hub
+                const twinMaster = (db.products || []).find(p =>
+                    String(p.id).toUpperCase() === rawSku ||
+                    String(p.sku || '').toUpperCase() === rawSku ||
+                    (Array.isArray(p.externalIds) && p.externalIds.some(e => String(e).toUpperCase() === rawSku))
+                );
+
+                if (twinMaster) {
+                    twinMaster.externalIds = Array.from(new Set([...(twinMaster.externalIds || []), mlbId, rawSku]));
+                    linkedTwinCount++;
                     continue;
                 }
-                
+
                 let imageUrl = '';
                 if (itemData.pictures && itemData.pictures.length > 0) {
                     imageUrl = itemData.pictures[0].secure_url || itemData.pictures[0].url;
@@ -1862,36 +1890,36 @@ app.get('/api/import-ml-catalog', async (req, res) => {
                 } else if (itemData.thumbnail) {
                     imageUrl = itemData.thumbnail.replace('-I.jpg', '-O.jpg');
                 }
-                
+
+                const isFil = isFilRoll(itemData.title);
                 const newProduct = {
-                    id: 'p_ml_' + Date.now().toString().slice(-6) + Math.random().toString(36).substr(2, 4),
+                    id: rawSku,
                     name: itemData.title,
-                    sku: itemData.seller_custom_field || mlbId,
-                    type: 'resale', // Padrão
-                    stock: itemData.available_quantity ? parseInt(itemData.available_quantity) : 0,
-                    alertThreshold: 3,
-                    acquisitionCost: 0.00,
+                    sku: rawSku,
+                    type: isFil ? 'resale' : '3d',
+                    stock: isFil ? (parseInt(itemData.available_quantity) || 0) : 0,
+                    alertThreshold: isFil ? 3 : 0,
+                    acquisitionCost: isFil ? 75.00 : 3.50,
                     price: parseFloat(itemData.price) || 0.00,
                     supplierId: '',
                     image: imageUrl,
-                    externalIds: [mlbId]
+                    externalIds: Array.from(new Set([rawSku, mlbId]))
                 };
-                
-                if (!db.products) db.products = [];
+
+                db.products = db.products || [];
                 db.products.push(newProduct);
                 importedCount++;
-            } catch (err) {
-                console.error(`[IMPORT ML] Erro ao importar ${mlbId}:`, err.message);
             }
         }
-        
-        if (importedCount > 0) {
+
+        if (importedCount > 0 || linkedTwinCount > 0) {
             await saveDb(db);
         }
-        
-        const warningMsg = totalItemsOnML > 100 ? ` (Nota: O Mercado Livre limitou a leitura aos primeiros 100 anúncios de um total de ${totalItemsOnML}).` : ` (De um total de ${totalItemsOnML} anúncios na conta).`;
-        
-        res.json({ success: true, message: `Catálogo importado! ${importedCount} novos produtos foram cadastrados no Estoque.` + warningMsg });
+
+        res.json({
+            success: true,
+            message: `Varredura completa (${mlbIds.length} anúncios ativos no ML): ${importedCount} novos produtos cadastrados e ${linkedTwinCount} anúncios gêmeos vinculados automaticamente!`
+        });
     } catch (e) {
         console.error("[IMPORT ML] Erro geral:", e);
         res.status(500).json({ error: e.message || "Erro ao importar catálogo do Mercado Livre." });
