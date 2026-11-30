@@ -309,6 +309,42 @@ app.post('/api/monthly-closings', async (req, res) => {
     }
 });
 
+// Helper universal para propagar imediatamente qualquer mudança de estoque para todas as frentes e anúncios gêmeos (Mercado Livre Contas 1 e 2)
+async function propagateStockToAllFronts(product, db, sourceReason = 'SYNC', excludeMlbId = null) {
+    try {
+        if (!product || product.type === '3d') return;
+        const newSt = Math.max(0, parseInt(product.stock) || 0);
+        const mlbIds = Array.from(new Set(
+            [product.id, product.sku, ...(product.externalIds || [])]
+                .filter(x => String(x || '').toUpperCase().startsWith('MLB'))
+                .map(x => String(x).trim().toUpperCase())
+                .filter(x => x !== String(excludeMlbId || '').toUpperCase())
+        ));
+        if (mlbIds.length === 0) return;
+
+        const mlTok1 = await getValidAccessToken('mercadolivre', db).catch(() => null);
+        const mlTok2 = await getValidAccessToken('mercadolivre2', db).catch(() => null);
+        const tokens = [mlTok1, mlTok2].filter(Boolean);
+        if (tokens.length === 0) return;
+
+        for (const mId of mlbIds) {
+            for (const tok of tokens) {
+                const r = await fetch(`https://api.mercadolibre.com/items/${mId}`, {
+                    method: 'PUT',
+                    headers: { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ available_quantity: newSt })
+                }).catch(() => null);
+                if (r && r.ok) {
+                    console.log(`[PROPAGATE-STOCK] (${sourceReason}) Anúncio ${mId} atualizado para ${newSt} un no Mercado Livre.`);
+                    break;
+                }
+            }
+        }
+    } catch (err) {
+        console.error('[PROPAGATE-STOCK ERROR]:', err.message);
+    }
+}
+
 // Endpoint genérico e atômico para mutações do Frontend
 app.post('/api/mutate', async (req, res) => {
     await withDbLock(async () => {
@@ -332,6 +368,7 @@ app.post('/api/mutate', async (req, res) => {
                     if (product) {
                         if (product.stock !== undefined) {
                             product.stock = Math.max(0, product.stock - quantity);
+                            propagateStockToAllFronts(product, db, 'VENDA-MANUAL-HUB').catch(() => {});
                         }
                         
                         if (product.type === '3d' && product.weight && product.filamentId) {
@@ -379,14 +416,20 @@ app.post('/api/mutate', async (req, res) => {
                             const qty = s.quantity || 1;
                             if (newStatus === 'Cancelado') {
                                 // Devolver ao estoque
-                                if (product.stock !== undefined) product.stock += qty;
+                                if (product.stock !== undefined) {
+                                    product.stock += qty;
+                                    propagateStockToAllFronts(product, db, 'CANCELAMENTO-HUB').catch(() => {});
+                                }
                                 if (product.type === '3d' && product.weight && product.filamentId) {
                                     const filament = db.filaments?.find(f => f.id === product.filamentId);
                                     if (filament) filament.currentWeight = parseFloat((filament.currentWeight + (product.weight * qty)).toFixed(1));
                                 }
                             } else {
                                 // Retirar do estoque novamente
-                                if (product.stock !== undefined) product.stock = Math.max(0, product.stock - qty);
+                                if (product.stock !== undefined) {
+                                    product.stock = Math.max(0, product.stock - qty);
+                                    propagateStockToAllFronts(product, db, 'REATIVACAO-VENDA-HUB').catch(() => {});
+                                }
                                 if (product.type === '3d' && product.weight && product.filamentId) {
                                     const filament = db.filaments?.find(f => f.id === product.filamentId);
                                     if (filament) filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - (product.weight * qty)).toFixed(1)));
@@ -702,6 +745,7 @@ app.post('/api/webhooks/:provider', async (req, res) => {
                     
                     if (oldStock !== itemData.available_quantity) {
                         logMsg = `[WEBHOOK] Estoque do produto final "${itemData.title}" atualizado via ML: de ${oldStock} para ${itemData.available_quantity}.`;
+                        propagateStockToAllFronts(existingProduct, db, 'WEBHOOK-ML-ITEM', mlbId).catch(() => {});
                     } else {
                         logMsg = `[WEBHOOK] Produto final "${itemData.title}" verificado (Sem mudança de estoque).`;
                     }
@@ -904,8 +948,13 @@ app.post('/api/webhooks/:provider', async (req, res) => {
             message: `⚡ Webhook [${provider.toUpperCase()}] recebido. Pedido #${orderId} de ${buyer}.`
         };
         
-        // Busca produto correspondente no estoque para baixa
-        let product = db.products.find(p => p.id === productId || p.name.toLowerCase() === productName.toLowerCase());
+        // Busca produto correspondente no estoque para baixa (incluindo SKU e externalIds gêmeos)
+        let product = db.products.find(p =>
+            p.id === productId ||
+            p.sku === productId ||
+            (p.externalIds && p.externalIds.includes(productId)) ||
+            (p.name && p.name.toLowerCase() === productName.toLowerCase())
+        );
         let deductionLogs = [];
         
         if (product) {
@@ -917,6 +966,7 @@ app.post('/api/webhooks/:provider', async (req, res) => {
                 product.stock = Math.max(0, product.stock - quantity);
                 if (oldStock !== product.stock) {
                     deductionLogs.push(`📦 Estoque atualizado: -${quantity} un de "${product.name}" (Restam ${product.stock} un).`);
+                    propagateStockToAllFronts(product, db, `WEBHOOK-ORDER-${provider.toUpperCase()}`).catch(() => {});
                 }
             }
 
@@ -3663,7 +3713,7 @@ async function pollMercadoLivreOrders() {
                     freshDb.products.push(product);
                 }
 
-                // Baixa de estoque físico para todos os produtos
+                // Baixa de estoque físico para todos os produtos e propagação imediata para anúncios gêmeos
                 if (product.stock !== undefined) {
                     const oldStock = product.stock;
                     product.stock = Math.max(0, product.stock - quantity);
@@ -3675,6 +3725,7 @@ async function pollMercadoLivreOrders() {
                             type: 'info',
                             message: `📦 Estoque atualizado: -${quantity} un de "${product.name}" (Restam ${product.stock} un).`
                         });
+                        await propagateStockToAllFronts(product, freshDb, 'AUTOSYNC-ML-ORDER', productId);
                     }
                 }
 
@@ -3770,7 +3821,10 @@ async function pollCancelledOrders() {
                 const product = freshDb.products?.find(p => p.id === sale.productId || (p.externalIds && p.externalIds.includes(sale.productId)));
                 if (product) {
                     const qty = sale.quantity || 1;
-                    if (product.stock !== undefined) product.stock += qty;
+                    if (product.stock !== undefined) {
+                        product.stock += qty;
+                        await propagateStockToAllFronts(product, freshDb, 'AUTOSYNC-ML-CANCEL');
+                    }
                     if (product.type === '3d' && product.weight && product.filamentId) {
                         const filament = freshDb.filaments?.find(f => f.id === product.filamentId);
                         if (filament) filament.currentWeight = parseFloat((filament.currentWeight + (product.weight * qty)).toFixed(1));
