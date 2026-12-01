@@ -3495,14 +3495,25 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             itensPorCaixa: 1,
             descricaoCurta: plainDesc.slice(0, 1500),
             descricaoComplementar: plainDesc,
-            categoria: { id: 14323555 },
+            categoria: { id: 14323573 },
             dimensoes: {
                 largura: isFil ? 21 : 16,
                 altura: isFil ? 8 : 10,
                 profundidade: isFil ? 21 : 16,
                 unidadeMedida: 1
             },
-            midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined
+            midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined,
+            camposCustomizados: [
+                { idCampoCustomizado: 14765729, valor: '370456047' },
+                { idCampoCustomizado: 14765763, valor: '370456133' },
+                { idCampoCustomizado: 14766227, valor: '370457151' },
+                { idCampoCustomizado: 14765730, valor: '000000000000' },
+                { idCampoCustomizado: 14765731, valor: 'PLA175' },
+                { idCampoCustomizado: 14765732, valor: 'intelbras' },
+                { idCampoCustomizado: 14766228, valor: '000000000000' },
+                { idCampoCustomizado: 14766235, valor: 'PLA175' },
+                { idCampoCustomizado: 14766237, valor: 'intelbras' }
+            ]
         };
 
         let blingSaveRes;

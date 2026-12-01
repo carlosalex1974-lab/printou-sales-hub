@@ -879,7 +879,8 @@
                 setIsSidebarOpen(false);
             }, [activeTab]);
 
-            const currentYearMonth = new Date().toISOString().substring(0, 7);
+            const nowLocalDate = new Date();
+            const currentYearMonth = `${nowLocalDate.getFullYear()}-${String(nowLocalDate.getMonth() + 1).padStart(2, '0')}`;
             const [selectedMonth, setSelectedMonth] = useState(currentYearMonth);
 
             const availableMonths = useMemo(() => {
