@@ -3980,7 +3980,7 @@ async function runSystemGuardianAudit() {
         if (mlToken && idArr.length > 0) {
             for (let i = 0; i < idArr.length; i += 20) {
                 const batch = idArr.slice(i, i + 20);
-                const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}`, {
+                const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}&attributes=id,title,available_quantity,status`, {
                     headers: { 'Authorization': `Bearer ${mlToken}` }
                 });
                 if (r.ok) {
@@ -3988,9 +3988,49 @@ async function runSystemGuardianAudit() {
                     for (const x of d) {
                         if (x.code === 200 && x.body) mlMap.set(x.body.id, x.body);
                     }
+                } else {
+                    // Fallback item-a-item quando um lote retorna 403/erro (zero pontos cegos no ML)
+                    for (const singleId of batch) {
+                        try {
+                            const sr = await fetch(`https://api.mercadolibre.com/items/${singleId}?attributes=id,title,available_quantity,status`, {
+                                headers: { 'Authorization': `Bearer ${mlToken}` }
+                            });
+                            if (sr.ok) {
+                                const sd = await sr.json();
+                                if (sd && sd.id) mlMap.set(sd.id, sd);
+                            }
+                        } catch {}
+                    }
                 }
             }
 
+            // Consultar saldos reais no Bling ERP (em lotes de 50) para detectar divergências ML ↔ Bling mesmo quando o Hub já está certo
+            const blingStockMap = new Map();
+            if (blingToken) {
+                const filBlingIds = (db.products || [])
+                    .filter(p => isFilRoll(p.name) && p.blingId)
+                    .map(p => Number(p.blingId))
+                    .filter(id => Number.isFinite(id) && id > 0);
+                for (let i = 0; i < filBlingIds.length; i += 50) {
+                    const chunk = filBlingIds.slice(i, i + 50);
+                    const qs = chunk.map(id => `idsProdutos[]=${id}`).join('&');
+                    try {
+                        const sr = await fetch(`https://api.bling.com.br/Api/v3/estoques/saldos/${BLING_DEFAULT_DEPOSIT_ID}?${qs}`, {
+                            headers: { 'Authorization': `Bearer ${blingToken}` }
+                        });
+                        if (sr.ok) {
+                            const sd = await sr.json();
+                            for (const item of (sd.data || [])) {
+                                if (item?.produto?.id) {
+                                    blingStockMap.set(Number(item.produto.id), Number(item.saldoFisicoTotal) || 0);
+                                }
+                            }
+                        }
+                    } catch {}
+                }
+            }
+
+            // MERCADO LIVRE É 100% SOMENTE LEITURA (Fonte da Verdade) — nunca alterar anúncios no ML!
             for (const hp of (db.products || [])) {
                 if (!isFilRoll(hp.name)) {
                     if (hp.stock === undefined || hp.stock === null) {
@@ -4002,31 +4042,25 @@ async function runSystemGuardianAudit() {
                 const cIds = Array.from(new Set([hp.id, hp.sku, ...(hp.externalIds || [])].filter(id => String(id || '').startsWith('MLB'))));
                 const activeMatches = cIds.map(id => mlMap.get(id)).filter(it => it && it.status === 'active');
 
+                let targetStock = null;
                 if (activeMatches.length > 0) {
-                    const minActiveSt = Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0));
-                    // Se houver anúncio gêmeo ativo com estoque maior que o irmão que vendeu, equaliza no ML!
-                    for (const actIt of activeMatches) {
-                        if ((parseInt(actIt.available_quantity) || 0) !== minActiveSt) {
-                            await fetch(`https://api.mercadolibre.com/items/${actIt.id}`, {
-                                method: 'PUT',
-                                headers: { 'Authorization': `Bearer ${mlToken}`, 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ available_quantity: minActiveSt })
-                            });
-                            details.push(`🔄 Gêmeo ML equalizado [${actIt.id}]: ${actIt.available_quantity} → ${minActiveSt} un`);
-                            fixedStockCount++;
-                        }
-                    }
-                    if (hp.stock !== minActiveSt) {
-                        details.push(`📦 Estoque Hub + Bling alinhados ao ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": ${hp.stock} → ${minActiveSt} un`);
-                        hp.stock = minActiveSt;
-                        if (blingToken) await syncStockToBling(hp, minActiveSt, blingToken, 'GUARDIAN-ML-SYNC');
-                        fixedStockCount++;
-                    }
+                    const primaryMatch = activeMatches.find(it => it.id === hp.sku || it.id === hp.id);
+                    targetStock = primaryMatch
+                        ? (parseInt(primaryMatch.available_quantity) || 0)
+                        : Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0));
                 } else if (cIds.some(id => mlMap.has(id))) {
-                    if (hp.stock !== 0) {
-                        details.push(`📦 Anúncio pausado no ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": Hub + Bling ${hp.stock} → 0 un`);
-                        hp.stock = 0;
-                        if (blingToken) await syncStockToBling(hp, 0, blingToken, 'GUARDIAN-ML-PAUSED');
+                    targetStock = 0;
+                }
+
+                if (targetStock !== null) {
+                    const hubDiff = Number(hp.stock) !== targetStock;
+                    const blingIdNum = hp.blingId ? Number(hp.blingId) : null;
+                    const blingDiff = blingIdNum && blingStockMap.has(blingIdNum) && blingStockMap.get(blingIdNum) !== targetStock;
+
+                    if (hubDiff || blingDiff) {
+                        details.push(`📦 Estoque Hub + Bling alinhados ao ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingIdNum && blingStockMap.has(blingIdNum) ? blingStockMap.get(blingIdNum) : '?'}→${targetStock} un`);
+                        hp.stock = targetStock;
+                        if (blingToken) await syncStockToBling(hp, targetStock, blingToken, 'GUARDIAN-ML-SYNC');
                         fixedStockCount++;
                     }
                 }
