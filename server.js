@@ -309,7 +309,52 @@ app.post('/api/monthly-closings', async (req, res) => {
     }
 });
 
-// Helper universal para propagar imediatamente qualquer mudança de estoque para todas as frentes e anúncios gêmeos (Mercado Livre Contas 1 e 2)
+const BLING_DEFAULT_DEPOSIT_ID = 14889156447; // Depósito padrão "Geral"
+
+async function syncStockToBling(product, newSt, blingTokenOverride = null, sourceReason = 'SYNC') {
+    try {
+        const blingToken = blingTokenOverride || await getBlingValidAccessToken().catch(() => null);
+        if (!blingToken) return false;
+
+        let blingId = product.blingId;
+        if (!blingId) {
+            const sku = String(product.sku || product.id || '').trim().toUpperCase();
+            if (!sku) return false;
+            const sr = await fetch(`https://api.bling.com.br/Api/v3/produtos?codigo=${encodeURIComponent(sku)}`, {
+                headers: { 'Authorization': `Bearer ${blingToken}`, 'Accept': 'application/json' }
+            }).catch(() => null);
+            if (sr && sr.ok) {
+                const sd = await sr.json();
+                blingId = sd?.data?.[0]?.id || null;
+                if (blingId) product.blingId = blingId;
+            }
+        }
+        if (!blingId) return false;
+
+        const r = await fetch('https://api.bling.com.br/Api/v3/estoques', {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${blingToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                produto: { id: blingId },
+                deposito: { id: BLING_DEFAULT_DEPOSIT_ID },
+                operacao: 'B',
+                quantidade: Math.max(0, parseInt(newSt) || 0),
+                observacoes: `Printou Sales Hub (${sourceReason})`
+            })
+        }).catch(() => null);
+
+        if (r && r.ok) {
+            console.log(`[PROPAGATE-STOCK-BLING] (${sourceReason}) Produto ${product.sku || product.id} (Bling #${blingId}) atualizado para ${newSt} un.`);
+            return true;
+        }
+        return false;
+    } catch (e) {
+        console.error('[PROPAGATE-STOCK-BLING ERROR]:', e.message);
+        return false;
+    }
+}
+
+// Helper universal para propagar imediatamente qualquer mudança de estoque para todas as frentes: Mercado Livre (Contas 1 e 2) + Bling ERP (Shopee & TikTok Shop)
 async function propagateStockToAllFronts(product, db, sourceReason = 'SYNC', excludeMlbId = null) {
     try {
         if (!product || product.type === '3d') return;
@@ -320,26 +365,29 @@ async function propagateStockToAllFronts(product, db, sourceReason = 'SYNC', exc
                 .map(x => String(x).trim().toUpperCase())
                 .filter(x => x !== String(excludeMlbId || '').toUpperCase())
         ));
-        if (mlbIds.length === 0) return;
 
-        const mlTok1 = await getValidAccessToken('mercadolivre', db).catch(() => null);
-        const mlTok2 = await getValidAccessToken('mercadolivre2', db).catch(() => null);
-        const tokens = [mlTok1, mlTok2].filter(Boolean);
-        if (tokens.length === 0) return;
-
-        for (const mId of mlbIds) {
-            for (const tok of tokens) {
-                const r = await fetch(`https://api.mercadolibre.com/items/${mId}`, {
-                    method: 'PUT',
-                    headers: { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ available_quantity: newSt })
-                }).catch(() => null);
-                if (r && r.ok) {
-                    console.log(`[PROPAGATE-STOCK] (${sourceReason}) Anúncio ${mId} atualizado para ${newSt} un no Mercado Livre.`);
-                    break;
+        // 1. Propagar para Mercado Livre (Contas 1 e 2)
+        if (mlbIds.length > 0) {
+            const mlTok1 = await getValidAccessToken('mercadolivre', db).catch(() => null);
+            const mlTok2 = await getValidAccessToken('mercadolivre2', db).catch(() => null);
+            const tokens = [mlTok1, mlTok2].filter(Boolean);
+            for (const mId of mlbIds) {
+                for (const tok of tokens) {
+                    const r = await fetch(`https://api.mercadolibre.com/items/${mId}`, {
+                        method: 'PUT',
+                        headers: { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ available_quantity: newSt })
+                    }).catch(() => null);
+                    if (r && r.ok) {
+                        console.log(`[PROPAGATE-STOCK] (${sourceReason}) Anúncio ${mId} atualizado para ${newSt} un no Mercado Livre.`);
+                        break;
+                    }
                 }
             }
         }
+
+        // 2. Propagar imediatamente para o Bling ERP (alimenta Shopee 02 e TikTok Shop)
+        await syncStockToBling(product, newSt, null, sourceReason);
     } catch (err) {
         console.error('[PROPAGATE-STOCK ERROR]:', err.message);
     }
@@ -3541,6 +3589,10 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             return res.status(400).json({ error: `Erro ao enviar ficha completa para o Bling: ${errTxt}` });
         }
 
+        if (finalBlingId) {
+            await syncStockToBling({ blingId: finalBlingId, sku: skuCode, id: skuCode }, stock, blingToken, 'PREPARE-SHOPEE-ITEM');
+        }
+
         if (prod) {
             prod.sku = skuCode;
             if (finalBlingId) prod.blingId = finalBlingId;
@@ -3965,14 +4017,16 @@ async function runSystemGuardianAudit() {
                         }
                     }
                     if (hp.stock !== minActiveSt) {
-                        details.push(`📦 Estoque Hub alinhado ao ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": ${hp.stock} → ${minActiveSt} un`);
+                        details.push(`📦 Estoque Hub + Bling alinhados ao ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": ${hp.stock} → ${minActiveSt} un`);
                         hp.stock = minActiveSt;
+                        if (blingToken) await syncStockToBling(hp, minActiveSt, blingToken, 'GUARDIAN-ML-SYNC');
                         fixedStockCount++;
                     }
                 } else if (cIds.some(id => mlMap.has(id))) {
                     if (hp.stock !== 0) {
-                        details.push(`📦 Anúncio pausado no ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock} → 0 un`);
+                        details.push(`📦 Anúncio pausado no ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": Hub + Bling ${hp.stock} → 0 un`);
                         hp.stock = 0;
+                        if (blingToken) await syncStockToBling(hp, 0, blingToken, 'GUARDIAN-ML-PAUSED');
                         fixedStockCount++;
                     }
                 }
