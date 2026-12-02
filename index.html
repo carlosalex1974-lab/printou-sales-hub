@@ -1064,32 +1064,46 @@
                 
                 const productCostTotal = prod ? (typeof calculateProductCost === 'function' ? calculateProductCost(prod) : 0) * qty : 0;
                 
-                let fee = 0;
-                if (chan) {
-                    let fixedFee = chan.fixedFee || 0;
-                    if ((chan.id.startsWith('ml') || chan.name.toLowerCase().includes('mercado')) && sale.grossValue >= 79) {
-                        fixedFee = 0;
-                    }
-                    fee = (sale.grossValue * ((chan.commission || 0) / 100)) + (fixedFee * qty);
-                }
-                
-                let shipping = 0;
+                const hasRealBlingFee = sale.blingFee !== undefined && sale.blingFee !== null && parseFloat(sale.blingFee) > 0;
+                const hasRealBlingShipping = sale.blingShipping !== undefined && sale.blingShipping !== null && parseFloat(sale.blingShipping) > 0;
                 const isTiktok = sale.channelId === 'tiktok' || (chan && chan.name && chan.name.toLowerCase().includes('tiktok'));
-                const isFilamentSale = (prod && prod.type === 'resale') || /filamento|\bpla\b|petg|\babs\b|\btpu\b|\basa\b|elegoo|fusionx|soleyin/i.test(`${prod?.name || ''} ${sale?.notes || ''}`);
-                const hasAffiliate = isTiktok ? (sale.isAffiliate !== undefined ? Boolean(sale.isAffiliate) : isFilamentSale) : Boolean(sale.isAffiliate);
-                const affiliateRate = hasAffiliate ? (sale.affiliateRate !== undefined && sale.affiliateRate !== '' && !isNaN(parseFloat(sale.affiliateRate)) ? parseFloat(sale.affiliateRate) : 8) : 0;
-                const affiliateFee = hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0;
-                const platformFee = fee;
-                fee = platformFee + affiliateFee;
                 const isShopee = sale.channelId === 'shopee' || (chan && chan.name && chan.name.toLowerCase().includes('shopee'));
-                if (sale.channelId === 'direta' || isTiktok || isShopee) {
-                    // Venda Direta / Pix / TikTok Shop: Usa estritamente o frete informado na venda (padrão R$ 0,00)
+                const isFilamentSale = (prod && prod.type === 'resale') || /filamento|\bpla\b|petg|\babs\b|\btpu\b|\basa\b|elegoo|fusionx|soleyin/i.test(`${prod?.name || ''} ${sale?.notes || ''}`);
+
+                let platformFee = 0;
+                let affiliateFee = 0;
+                let hasAffiliate = isTiktok ? (sale.isAffiliate !== undefined ? Boolean(sale.isAffiliate) : isFilamentSale) : Boolean(sale.isAffiliate);
+                let affiliateRate = hasAffiliate ? (sale.affiliateRate !== undefined && sale.affiliateRate !== '' && !isNaN(parseFloat(sale.affiliateRate)) ? parseFloat(sale.affiliateRate) : 8) : 0;
+
+                if (hasRealBlingFee) {
+                    // Usa a taxa REAL exata importada pelo Bling ERP (ML, Shopee 02 ou TikTok Shop)!
+                    platformFee = parseFloat(sale.blingFee);
+                    // No TikTok Shop, a taxa de 19% configurada no Bling já engloba comissão + afiliado + taxa fixa (evita duplicar afiliado)
+                    affiliateFee = isTiktok ? 0 : (hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0);
+                } else {
+                    if (chan) {
+                        let fixedFee = chan.fixedFee || 0;
+                        if ((chan.id.startsWith('ml') || chan.name.toLowerCase().includes('mercado')) && sale.grossValue >= 79) {
+                            fixedFee = 0;
+                        }
+                        platformFee = (sale.grossValue * ((chan.commission || 0) / 100)) + (fixedFee * qty);
+                    }
+                    affiliateFee = hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0;
+                }
+
+                const fee = platformFee + affiliateFee;
+
+                let shipping = 0;
+                if (hasRealBlingShipping) {
+                    // Usa o frete REAL exato descontado pelo marketplace (ex.: R$ 17,15 em vez da estimativa de R$ 22,00)
+                    shipping = parseFloat(sale.blingShipping);
+                } else if (sale.channelId === 'direta' || isTiktok || isShopee) {
+                    // Venda Direta / Pix / TikTok Shop / Shopee: Usa estritamente o frete informado na venda (padrão R$ 0,00)
                     shipping = (sale.shipping !== undefined && sale.shipping !== null && sale.shipping !== '' && !isNaN(parseFloat(sale.shipping)))
                         ? parseFloat(sale.shipping)
                         : 0;
                 } else {
-                    // Canais Online (Mercado Livre, Shopee, Site):
-                    // Determina o custo de frete do vendedor (se o produto tiver frete personalizado configurado, inclusive 0)
+                    // Canais Online (Mercado Livre, Site) sem frete real importado do Bling: usa estimativa padrão
                     let sellerShippingUnit;
                     if (prod && prod.customShippingCost !== undefined && prod.customShippingCost !== null && !isNaN(parseFloat(prod.customShippingCost))) {
                         sellerShippingUnit = parseFloat(prod.customShippingCost);
@@ -1105,7 +1119,6 @@
                         ? parseFloat(sale.shipping)
                         : 0;
 
-                    // Se o valor gravado na venda for desproporcionalmente alto (frete bruto de transportadora R$ 43,50 / R$ 87,00) ou 0 e o canal cobrar frete do vendedor
                     if (rawShip > expectedSellerShipping + 0.05 || (rawShip === 0 && expectedSellerShipping > 0)) {
                         shipping = expectedSellerShipping;
                     } else {
@@ -1126,6 +1139,8 @@
                     affiliateFee: isNaN(affiliateFee) ? 0 : affiliateFee,
                     affiliateRate: affiliateRate,
                     hasAffiliate: hasAffiliate,
+                    isRealBlingFee: hasRealBlingFee,
+                    isRealBlingShipping: hasRealBlingShipping,
                     netProfit: isNaN(netProfit) ? 0 : netProfit,
                     shippingApplied: safeShipping
                 };

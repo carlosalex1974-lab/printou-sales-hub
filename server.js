@@ -2780,6 +2780,40 @@ async function syncBlingOrdersCore() {
         let newSalesCount = 0;
         let updatedCount = 0;
 
+        const mapBlingSituacao = (sit) => {
+            const sid = Number(sit?.id);
+            const sval = sit?.valor;
+            const svalStr = String(sval ?? '').toLowerCase();
+            if (sid === 12 || Number(sval) === 2 || svalStr.includes('cancel')) return 'Cancelado';
+            if (sid === 9 || Number(sval) === 1 || svalStr.includes('atendido') || svalStr.includes('conclu')) return 'Entregue';
+            return 'Pago';
+        };
+
+        const fetchBlingOrderDetail = async (orderIdStr) => {
+            let detailRes = await fetch(`https://api.bling.com.br/Api/v3/pedidos/vendas/${orderIdStr}`, {
+                method: 'GET',
+                headers: {
+                    'Authorization': `Bearer ${accessToken}`,
+                    'Accept': 'application/json'
+                }
+            });
+            if (detailRes.status === 429) {
+                await new Promise(r => setTimeout(r, 1200));
+                detailRes = await fetch(`https://api.bling.com.br/Api/v3/pedidos/vendas/${orderIdStr}`, {
+                    method: 'GET',
+                    headers: {
+                        'Authorization': `Bearer ${accessToken}`,
+                        'Accept': 'application/json'
+                    }
+                });
+            }
+            if (!detailRes.ok) return null;
+            const json = await detailRes.json();
+            return json?.data || null;
+        };
+
+        let detailFetchCount = 0;
+
         for (const order of orders) {
             const externalId = String(order.numeroLoja || order.numero || order.id);
             const orderIdStr = String(order.id);
@@ -2790,6 +2824,9 @@ async function syncBlingOrdersCore() {
             const rawObs = String(order.observacoes || '').toLowerCase();
             const rawNum = String(order.numeroLoja || '');
 
+            // Ignora a antiga Shopee 01 (desativada)
+            if (rawLoja === '206313390') continue;
+
             if (rawLoja === '206269479' || rawObs.includes('tiktok') || rawNum.startsWith('57') || rawNum.startsWith('58') || /^5\d{15,}/.test(rawNum) || rawLoja.includes('tiktok')) {
                 channelId = 'tiktok';
             } else if (rawLoja === '206264816' || rawLoja === '206342497' || rawObs.includes('mercado') || rawObs.includes('meli') || rawNum.startsWith('2000') || rawNum.startsWith('MLB') || rawLoja.includes('ml')) {
@@ -2798,12 +2835,8 @@ async function syncBlingOrdersCore() {
                 channelId = 'shopee';
             }
 
-            // Mapeamento de status
-            let saleStatus = 'Pago';
-            const situacao = order.situacao?.valor || '';
-            if (situacao === 'Atendido' || situacao === 'Concluído') saleStatus = 'Entregue';
-            else if (situacao === 'Cancelado') saleStatus = 'Cancelado';
-            else if (situacao === 'Em andamento' || situacao === 'Em digitação') saleStatus = 'Pago';
+            // Mapeamento correto de status do Bling API v3 (id=12/valor=2 Cancelado, id=9/valor=1 Atendido)
+            const saleStatus = mapBlingSituacao(order.situacao);
 
             const isMLOrder = rawLoja === '206264816' || rawLoja === '206342497' || rawObs.includes('mercado') || rawObs.includes('meli') || rawNum.startsWith('2000') || rawNum.startsWith('MLB') || rawLoja.includes('ml');
 
@@ -2816,7 +2849,7 @@ async function syncBlingOrdersCore() {
                 (s.packId && s.packId === externalId)
             );
 
-            // Para pedidos do Mercado Livre, NUNCA criamos duplicata
+            // Para pedidos do Mercado Livre, NUNCA criamos duplicata — mas enriquecemos com taxas reais + frete real do Bling!
             if (isMLOrder) {
                 if (!existingSale) {
                     existingSale = db.sales.find(s => {
@@ -2844,6 +2877,30 @@ async function syncBlingOrdersCore() {
                         existingSale.status = saleStatus;
                         mlChanged = true;
                     }
+                    // Enriquecer venda do ML com taxa real (taxaComissao) e frete real (custoFrete) importados pelo Bling
+                    if (!existingSale.blingFeeSynced && detailFetchCount < 45) {
+                        try {
+                            const detailObj = await fetchBlingOrderDetail(orderIdStr);
+                            detailFetchCount++;
+                            if (detailObj) {
+                                const realFee = parseFloat(detailObj.taxas?.taxaComissao) || 0;
+                                const realShip = parseFloat(detailObj.taxas?.custoFrete) || 0;
+                                if (realFee > 0) existingSale.blingFee = parseFloat(realFee.toFixed(2));
+                                if (realShip > 0) {
+                                    existingSale.blingShipping = parseFloat(realShip.toFixed(2));
+                                    existingSale.shipping = parseFloat(realShip.toFixed(2));
+                                }
+                                if (detailObj.parcelas?.[0]?.dataVencimento) {
+                                    existingSale.blingDueDate = detailObj.parcelas[0].dataVencimento;
+                                }
+                                existingSale.blingFeeSynced = true;
+                                mlChanged = true;
+                            }
+                            await new Promise(r => setTimeout(r, 380));
+                        } catch (e) {
+                            console.error("[BLING SYNC ML TAXAS]", e.message);
+                        }
+                    }
                     if (mlChanged) updatedCount++;
                 }
                 // Mercado Livre já é gerenciado pelo poller do ML em tempo real. Nunca duplicar!
@@ -2851,39 +2908,33 @@ async function syncBlingOrdersCore() {
             }
 
             if (!existingSale) {
-                // Buscar detalhes dos itens do pedido no Bling para pegar todos os produtos e a quantidade total real
+                // Buscar detalhes dos itens e taxas reais do pedido no Bling
                 let itemDesc = '';
                 let itemSku = '';
                 let itemQty = 1;
                 let orderItems = [];
+                let blingFee = 0;
+                let blingShipping = 0;
+                let blingDueDate = null;
+                let blingTotalProdutos = parseFloat(order.totalProdutos) || 0;
+                let blingRawDiscount = parseFloat(order.desconto?.valor) || 0;
 
                 try {
-                    let detailRes = await fetch(`https://api.bling.com.br/Api/v3/pedidos/vendas/${orderIdStr}`, {
-                        method: 'GET',
-                        headers: {
-                            'Authorization': `Bearer ${accessToken}`,
-                            'Accept': 'application/json'
-                        }
-                    });
-                    if (detailRes.status === 429) {
-                        await new Promise(r => setTimeout(r, 1200));
-                        detailRes = await fetch(`https://api.bling.com.br/Api/v3/pedidos/vendas/${orderIdStr}`, {
-                            method: 'GET',
-                            headers: {
-                                'Authorization': `Bearer ${accessToken}`,
-                                'Accept': 'application/json'
-                            }
-                        });
-                    }
-                    if (detailRes.ok) {
-                        const detailData = await detailRes.json();
-                        const interCnpj = String(detailData.data?.intermediador?.cnpj || '').replace(/\D/g, '');
+                    const detailObj = await fetchBlingOrderDetail(orderIdStr);
+                    detailFetchCount++;
+                    if (detailObj) {
+                        const interCnpj = String(detailObj.intermediador?.cnpj || '').replace(/\D/g, '');
                         if (interCnpj === '35635824000112') {
                             channelId = 'shopee';
                         } else if (interCnpj === '27415911000136') {
                             channelId = 'tiktok';
                         }
-                        orderItems = Array.isArray(detailData.data?.itens) ? detailData.data.itens : [];
+                        blingFee = parseFloat(detailObj.taxas?.taxaComissao) || 0;
+                        blingShipping = parseFloat(detailObj.taxas?.custoFrete) || 0;
+                        blingDueDate = detailObj.parcelas?.[0]?.dataVencimento || null;
+                        blingTotalProdutos = parseFloat(detailObj.totalProdutos) || blingTotalProdutos;
+                        blingRawDiscount = parseFloat(detailObj.desconto?.valor) || blingRawDiscount;
+                        orderItems = Array.isArray(detailObj.itens) ? detailObj.itens : [];
                         if (orderItems.length > 0) {
                             const firstItem = orderItems[0];
                             itemSku = String(firstItem.codigo || '').trim().toUpperCase();
@@ -2898,7 +2949,7 @@ async function syncBlingOrdersCore() {
                             }
                         }
                     }
-                    await new Promise(r => setTimeout(r, 450));
+                    await new Promise(r => setTimeout(r, 400));
                 } catch(e) {
                     console.error("[BLING SYNC] Erro ao buscar itens do pedido:", e.message);
                 }
@@ -2942,6 +2993,7 @@ async function syncBlingOrdersCore() {
                 }
 
                 // Baixa automática de estoque no Hub para CADA item do pedido (vendas válidas não canceladas)
+                // NOTA: Mercado Livre é 100% SOMENTE LEITURA — nunca enviar PUT para o ML aqui!
                 if (saleStatus !== 'Cancelado') {
                     const itemsToDeduct = orderItems.length > 0
                         ? orderItems.map(it => ({
@@ -2966,22 +3018,6 @@ async function syncBlingOrdersCore() {
                                     type: 'info',
                                     message: `📦 [${channelId.toUpperCase()}] Estoque atualizado: -${deductQty} un de "${targetProd.name}" (Restam ${targetProd.stock} un).`
                                 });
-                                // Propaga a baixa do TikTok/Bling diretamente para os anúncios gêmeos ativos no Mercado Livre
-                                try {
-                                    const mlTokenForDeduct = await getValidAccessToken('mercadolivre', db);
-                                    if (mlTokenForDeduct) {
-                                        const mlbIdsToUpdate = Array.from(new Set([targetProd.id, targetProd.sku, ...(targetProd.externalIds || [])].filter(id => String(id || '').startsWith('MLB'))));
-                                        for (const mlbId of mlbIdsToUpdate) {
-                                            await fetch(`https://api.mercadolibre.com/items/${mlbId}`, {
-                                                method: 'PUT',
-                                                headers: { 'Authorization': `Bearer ${mlTokenForDeduct}`, 'Content-Type': 'application/json' },
-                                                body: JSON.stringify({ available_quantity: targetProd.stock })
-                                            });
-                                        }
-                                    }
-                                } catch (mlPushErr) {
-                                    console.error("[ML PUSH STOCK] Erro ao atualizar estoque no ML após venda Bling/TikTok:", mlPushErr.message);
-                                }
                             }
                         }
                         if ((targetProd.type === '3d' || targetProd.type === 'print') && targetProd.weight && targetProd.filamentId) {
@@ -2994,34 +3030,44 @@ async function syncBlingOrdersCore() {
                     }
                 }
 
-                const shippingVal = (channelId === 'tiktok' || channelId === 'shopee') ? 0 : (parseFloat(order.transporte?.frete) || 0);
+                const orderTotalVal = parseFloat(order.total) || 0;
+                // Evita descontar o cupom DUAS VEZES quando order.total já vem líquido do desconto (totalProdutos - desconto = total)
+                const alreadyDiscountedInTotal = blingRawDiscount > 0 && blingTotalProdutos > 0 && Math.abs((blingTotalProdutos - blingRawDiscount) - orderTotalVal) < 0.05;
+                const effectiveDiscount = alreadyDiscountedInTotal ? 0 : blingRawDiscount;
+
+                const shippingVal = blingShipping > 0
+                    ? parseFloat(blingShipping.toFixed(2))
+                    : ((channelId === 'tiktok' || channelId === 'shopee') ? 0 : (parseFloat(order.transporte?.frete) || 0));
                 const isFilamentOrder = (matchedProd && matchedProd.type === 'resale') ||
                     /filamento|\bpla\b|petg|\babs\b|\btpu\b|\basa\b|elegoo|fusionx|soleyin/i.test(`${itemDesc || ''} ${matchedProd?.name || ''}`);
 
                 const newSale = {
                     id: orderIdStr,
                     externalId: externalId,
+                    blingOrderId: orderIdStr,
+                    blingNumero: order.numero,
                     date: (() => {
                         const now = new Date();
                         if (!order.data) return now.toISOString();
                         const rawDateStr = String(order.data).trim();
                         if (rawDateStr.length > 10) return new Date(rawDateStr).toISOString();
-                        // Data no formato YYYY-MM-DD vinda do Bling (que não envia hora/minuto):
-                        // Se for do dia de hoje no fuso de Brasília, usa o horário real exato da sincronização!
                         const todayBrt = now.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
                         if (rawDateStr === todayBrt) {
                             return now.toISOString();
                         }
-                        // Se for de um dia anterior sincronizado retroativamente, preserva o horário atual no dia do pedido
                         const timeBrt = now.toLocaleTimeString('en-GB', { timeZone: 'America/Sao_Paulo', hour12: false });
                         return new Date(`${rawDateStr}T${timeBrt}-03:00`).toISOString();
                     })(),
                     channelId: channelId,
                     productId: matchedProd ? matchedProd.id : ((db.products && db.products.length > 0) ? db.products[0].id : 'bling_item'),
                     quantity: itemQty,
-                    grossValue: parseFloat(order.total) || 0,
-                    discount: parseFloat(order.desconto?.valor) || 0,
+                    grossValue: orderTotalVal,
+                    discount: effectiveDiscount,
                     shipping: shippingVal,
+                    blingFee: blingFee > 0 ? parseFloat(blingFee.toFixed(2)) : 0,
+                    blingShipping: blingShipping > 0 ? parseFloat(blingShipping.toFixed(2)) : 0,
+                    blingFeeSynced: true,
+                    blingDueDate: blingDueDate,
                     isAffiliate: channelId === 'tiktok' ? isFilamentOrder : false,
                     affiliateRate: (channelId === 'tiktok' && isFilamentOrder) ? 8 : 0,
                     status: saleStatus,
@@ -3030,23 +3076,53 @@ async function syncBlingOrdersCore() {
                 db.sales.unshift(newSale);
                 newSalesCount++;
             } else {
-                // Atualiza status se mudou
+                // Atualiza status, canal e taxas reais se ainda não foram sincronizadas
+                let chg = false;
                 if (existingSale.status !== saleStatus) {
                     existingSale.status = saleStatus;
-                    updatedCount++;
+                    chg = true;
                 }
                 if (existingSale.channelId !== channelId) {
                     existingSale.channelId = channelId;
-                    updatedCount++;
+                    chg = true;
                 }
                 if (channelId === 'tiktok' && parseFloat(existingSale.shipping) > 0) {
                     existingSale.shipping = 0;
-                    updatedCount++;
+                    chg = true;
                 }
+                if (!existingSale.blingFeeSynced && detailFetchCount < 45) {
+                    try {
+                        const detailObj = await fetchBlingOrderDetail(orderIdStr);
+                        detailFetchCount++;
+                        if (detailObj) {
+                            const realFee = parseFloat(detailObj.taxas?.taxaComissao) || 0;
+                            const realShip = parseFloat(detailObj.taxas?.custoFrete) || 0;
+                            if (realFee > 0) existingSale.blingFee = parseFloat(realFee.toFixed(2));
+                            if (realShip > 0) {
+                                existingSale.blingShipping = parseFloat(realShip.toFixed(2));
+                                existingSale.shipping = parseFloat(realShip.toFixed(2));
+                            }
+                            if (detailObj.parcelas?.[0]?.dataVencimento) {
+                                existingSale.blingDueDate = detailObj.parcelas[0].dataVencimento;
+                            }
+                            // Corrige eventual desconto descontado em dobro
+                            const tp = parseFloat(detailObj.totalProdutos) || 0;
+                            const rd = parseFloat(detailObj.desconto?.valor) || 0;
+                            const tot = parseFloat(detailObj.total) || existingSale.grossValue || 0;
+                            if (rd > 0 && tp > 0 && Math.abs((tp - rd) - tot) < 0.05 && parseFloat(existingSale.discount) > 0) {
+                                existingSale.discount = 0;
+                            }
+                            existingSale.blingFeeSynced = true;
+                            chg = true;
+                        }
+                        await new Promise(r => setTimeout(r, 380));
+                    } catch {}
+                }
+                if (chg) updatedCount++;
             }
         }
 
-        // Sincronizar saldo real de estoque de filamentos tendo o MERCADO LIVRE como fonte da verdade
+        // Sincronizar saldo real de estoque de filamentos tendo o MERCADO LIVRE como fonte da verdade (com fallback 403!)
         let stockSyncedCount = 0;
         if (!global.lastMlStockSyncAt || (Date.now() - global.lastMlStockSyncAt > 10 * 60 * 1000)) {
             try {
@@ -3064,13 +3140,25 @@ async function syncBlingOrdersCore() {
                     const mlMap = new Map();
                     for (let i = 0; i < idArr.length; i += 20) {
                         const batch = idArr.slice(i, i + 20);
-                        const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}`, {
+                        const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}&attributes=id,title,available_quantity,status`, {
                             headers: { 'Authorization': `Bearer ${mlToken}` }
                         });
                         if (r.ok) {
                             const d = await r.json();
                             for (const x of d) {
                                 if (x.code === 200 && x.body) mlMap.set(x.body.id, x.body);
+                            }
+                        } else {
+                            for (const singleId of batch) {
+                                try {
+                                    const sr = await fetch(`https://api.mercadolibre.com/items/${singleId}?attributes=id,title,available_quantity,status`, {
+                                        headers: { 'Authorization': `Bearer ${mlToken}` }
+                                    });
+                                    if (sr.ok) {
+                                        const sd = await sr.json();
+                                        if (sd && sd.id) mlMap.set(sd.id, sd);
+                                    }
+                                } catch {}
                             }
                         }
                     }
@@ -3081,9 +3169,13 @@ async function syncBlingOrdersCore() {
                         }
                         const cIds = [hp.id, hp.sku, ...(hp.externalIds || [])].filter(id => String(id || '').startsWith('MLB'));
                         const activeMatches = cIds.map(id => mlMap.get(id)).filter(it => it && it.status === 'active');
-                        const targetSt = activeMatches.length > 0
-                            ? Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0))
-                            : (cIds.some(id => mlMap.has(id)) ? 0 : hp.stock || 0);
+                        let targetSt = hp.stock || 0;
+                        if (activeMatches.length > 0) {
+                            const prim = activeMatches.find(it => it.id === hp.sku || it.id === hp.id);
+                            targetSt = prim ? (parseInt(prim.available_quantity) || 0) : Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0));
+                        } else if (cIds.some(id => mlMap.has(id))) {
+                            targetSt = 0;
+                        }
                         if (hp.stock !== targetSt) {
                             hp.stock = targetSt;
                             stockSyncedCount++;
@@ -3127,10 +3219,120 @@ async function syncBlingOrdersCore() {
     return await blingSyncPromise;
 }
 
+// Sincronização Financeira (Contas a Pagar -> Despesas & Contas a Receber -> Fluxo de Caixa) do Bling ERP -> Hub
+async function syncBlingFinancialAccounts() {
+    try {
+        const accessToken = await getBlingValidAccessToken();
+        if (!accessToken) return { success: false, reason: 'no_token' };
+
+        const db = await readDb();
+        db.expenses = db.expenses || [];
+        let expensesImported = 0;
+        let expensesUpdated = 0;
+        let receivablesCount = 0;
+        let needsFinanceScope = false;
+
+        // 1. Contas a Pagar -> db.expenses (últimos 60 dias e próximos 60 dias)
+        const now = new Date();
+        const dIni = new Date(now.getTime() - 60 * 86400000).toISOString().slice(0, 10);
+        const dFim = new Date(now.getTime() + 60 * 86400000).toISOString().slice(0, 10);
+
+        const pagarRes = await fetch(`https://api.bling.com.br/Api/v3/contas/pagar?limite=100&dataInicial=${dIni}&dataFinal=${dFim}`, {
+            headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' }
+        });
+        if (pagarRes.status === 403) {
+            needsFinanceScope = true;
+        } else if (pagarRes.ok) {
+            const pagarData = await pagarRes.json();
+            const closedMonths = (db.monthlyClosings || []).map(c => c.month);
+            for (const c of (pagarData.data || [])) {
+                const bid = String(c.id);
+                const venc = String(c.vencimento || c.dataEmissao || now.toISOString().slice(0, 10)).slice(0, 10);
+                const comp = venc.slice(0, 7);
+                if (closedMonths.includes(comp)) continue; // Nunca altera mês já fechado!
+                // situacao Bling: 1=Em aberto, 2=Pago, 3=Parcialmente pago, 4=Devolvido, 5=Cancelado
+                if (Number(c.situacao) === 5) continue;
+                const status = Number(c.situacao) === 2 ? 'Pago' : 'Pendente';
+                const val = parseFloat(c.valor) || 0;
+                const desc = (c.historico || c.contato?.nome || `Conta Bling #${bid}`).trim();
+
+                const existing = db.expenses.find(e => String(e.blingContaPagarId) === bid);
+                if (!existing) {
+                    db.expenses.unshift({
+                        id: `bling_cp_${bid}`,
+                        blingContaPagarId: bid,
+                        description: desc,
+                        category: /filamento|fornecedor|compra|estoque/i.test(desc) ? 'Matéria-Prima' : 'Operacional / Bling',
+                        value: parseFloat(val.toFixed(2)),
+                        dueDate: venc,
+                        competency: comp,
+                        status
+                    });
+                    expensesImported++;
+                } else if (existing.status !== status || Math.abs((existing.value || 0) - val) > 0.01) {
+                    existing.status = status;
+                    existing.value = parseFloat(val.toFixed(2));
+                    existing.dueDate = venc;
+                    expensesUpdated++;
+                }
+            }
+        }
+
+        await new Promise(r => setTimeout(r, 400));
+
+        // 2. Contas a Receber -> db.blingReceivables (previsão de entradas dos marketplaces)
+        const receberRes = await fetch(`https://api.bling.com.br/Api/v3/contas/receber?limite=100&dataInicial=${dIni}&dataFinal=${dFim}`, {
+            headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' }
+        });
+        if (receberRes.status === 403) {
+            needsFinanceScope = true;
+        } else if (receberRes.ok) {
+            const receberData = await receberRes.json();
+            const list = (receberData.data || []).filter(c => Number(c.situacao) !== 5);
+            db.blingReceivables = list.map(c => ({
+                id: String(c.id),
+                vencimento: String(c.vencimento || '').slice(0, 10),
+                valor: parseFloat(c.valor) || 0,
+                situacao: Number(c.situacao) === 2 ? 'Recebido' : 'A Receber',
+                historico: c.historico || c.contato?.nome || '',
+                formaPagamentoId: c.formaPagamento?.id || null
+            }));
+            receivablesCount = db.blingReceivables.length;
+        }
+
+        if (expensesImported > 0 || expensesUpdated > 0 || receivablesCount > 0) {
+            db.blingFinanceLastSyncAt = new Date().toISOString();
+            await saveDb(db);
+        }
+
+        return {
+            success: !needsFinanceScope,
+            needsFinanceScope,
+            expensesImported,
+            expensesUpdated,
+            receivablesCount
+        };
+    } catch (err) {
+        console.error('[BLING FINANCE SYNC ERROR]:', err.message);
+        return { success: false, error: err.message };
+    }
+}
+
 // Endpoint para Sincronizar Pedidos do Bling em tempo real
 app.post('/api/bling/sync-orders', async (req, res) => {
     try {
         const result = await syncBlingOrdersCore();
+        const fin = await syncBlingFinancialAccounts().catch(() => null);
+        res.json({ ...result, finance: fin });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Endpoint dedicado para sincronização financeira Bling -> Hub (Contas a Pagar & Contas a Receber)
+app.post('/api/bling/sync-finance', async (req, res) => {
+    try {
+        const result = await syncBlingFinancialAccounts();
         res.json(result);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -4119,10 +4321,14 @@ async function runSystemGuardianAudit() {
 
 
 
-// Executa o Agente Guardião automaticamente a cada 10 minutos
-setInterval(() => {
-    runSystemGuardianAudit().catch(err => console.error('[GUARDIAN INTERVAL]', err.message));
+// Executa o Agente Guardião + Sync Financeiro Bling -> Hub automaticamente a cada 10 minutos
+setInterval(async () => {
+    await runSystemGuardianAudit().catch(err => console.error('[GUARDIAN INTERVAL]', err.message));
+    await syncBlingOrdersCore().catch(err => console.error('[BLING ORDERS INTERVAL]', err.message));
+    await syncBlingFinancialAccounts().catch(err => console.error('[BLING FINANCE INTERVAL]', err.message));
 }, 10 * 60 * 1000);
-setTimeout(() => {
-    runSystemGuardianAudit().catch(err => console.error('[GUARDIAN STARTUP]', err.message));
+setTimeout(async () => {
+    await runSystemGuardianAudit().catch(err => console.error('[GUARDIAN STARTUP]', err.message));
+    await syncBlingOrdersCore().catch(err => console.error('[BLING ORDERS STARTUP]', err.message));
+    await syncBlingFinancialAccounts().catch(err => console.error('[BLING FINANCE STARTUP]', err.message));
 }, 15000);
