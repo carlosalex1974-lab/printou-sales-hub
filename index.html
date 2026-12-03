@@ -516,19 +516,25 @@
         const mutateServer = async (collection, action, payload, id) => {
             try {
                 const targetId = id || (payload && payload.id);
-                await fetch('/api/mutate', {
+                const res = await fetch('/api/mutate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ collection, action, payload, id: targetId })
                 });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    console.error("Erro HTTP na mutação:", res.status, data);
+                    return { success: false, error: data.error || `HTTP ${res.status}` };
+                }
+                return data;
             } catch (e) {
                 console.error("Erro na mutação:", e);
+                return { success: false, error: e.message };
             }
         };
 
         function SearchableProductSelect({ products = [], selectedProductId, onSelect, label = "Produto Vendido" }) {
             const [searchTerm, setSearchTerm] = useState('');
-                const [activeInfoTooltip, setActiveInfoTooltip] = useState(null);
             const [isOpen, setIsOpen] = useState(false);
             const containerRef = useRef(null);
 
@@ -1651,11 +1657,11 @@
                         )}
 
                         {activeTab === 'expenses' && (
-                            <ExpensesView expenses={expenses} setExpenses={setExpenses} selectedMonth={selectedMonth} monthlyClosings={monthlyClosings} accounts={accounts} transactions={transactions} setTransactions={setTransactions} />
+                            <ExpensesView expenses={expenses} setExpenses={setExpenses} selectedMonth={selectedMonth} setSelectedMonth={setSelectedMonth} monthlyClosings={monthlyClosings} accounts={accounts} transactions={transactions} setTransactions={setTransactions} />
                         )}
 
                         {activeTab === 'cashflow' && (
-                            <CashflowView accounts={accounts} setAccounts={setAccounts} transactions={transactions} setTransactions={setTransactions} sales={sales} channels={channels} products={products} selectedMonth={selectedMonth} availableMonths={availableMonths} />
+                            <CashflowView accounts={accounts} setAccounts={setAccounts} transactions={transactions} setTransactions={setTransactions} sales={sales} channels={channels} products={products} selectedMonth={selectedMonth} availableMonths={availableMonths} computeSaleFinancials={computeSaleFinancials} />
                         )}
                     </main>
 
@@ -7666,18 +7672,29 @@
             }
 
             // --- ABA 8.5: CAIXA E BANCOS ---
-            function CashflowView({ accounts = [], setAccounts, transactions = [], setTransactions, sales = [], channels = [], products = [], selectedMonth, availableMonths = [] }) {
+            function CashflowView({ accounts = [], setAccounts, transactions = [], setTransactions, sales = [], channels = [], products = [], selectedMonth, availableMonths = [], computeSaleFinancials }) {
+                const getTodayLocal = () => {
+                    const n = new Date();
+                    return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
+                };
+                const [activeInfoTooltip, setActiveInfoTooltip] = useState(null);
                 const [isTransferring, setIsTransferring] = useState(false);
                 const [isAddingTransaction, setIsAddingTransaction] = useState(false);
                 const [viewPeriod, setViewPeriod] = useState(selectedMonth || 'ALL');
-                const [activeSubTab, setActiveSubTab] = useState('transactions'); // 'transactions' | 'ml-sales' | 'tiktok-sales'
+                const [activeSubTab, setActiveSubTab] = useState('transactions'); // 'transactions' | 'ml-sales' | 'shopee-sales' | 'tiktok-sales'
                 const [filterAccount, setFilterAccount] = useState('ALL');
                 const [filterType, setFilterType] = useState('ALL'); // 'ALL' | 'IN' | 'OUT'
                 const [searchTerm, setSearchTerm] = useState('');
 
+                useEffect(() => {
+                    if (selectedMonth && viewPeriod !== 'ALL') {
+                        setViewPeriod(selectedMonth);
+                    }
+                }, [selectedMonth]);
+
                 const [transferData, setTransferData] = useState({ 
                     amount: '', 
-                    date: new Date().toISOString().substring(0, 10), 
+                    date: getTodayLocal(), 
                     from: 'mercado-pago', 
                     to: 'caixa-principal',
                     description: 'Repasse de Saldo de Vendas'
@@ -7685,7 +7702,7 @@
                 const [transactionData, setTransactionData] = useState({ 
                     type: 'IN', 
                     amount: '', 
-                    date: new Date().toISOString().substring(0, 10), 
+                    date: getTodayLocal(), 
                     description: '', 
                     accountId: 'caixa-principal',
                     category: 'Aporte/Outros'
@@ -7699,7 +7716,7 @@
 
                 const handleEditClick = (tx) => { 
                     setEditingTxId(tx.id); 
-                    setEditTxData({ ...tx, date: new Date(tx.date).toISOString().substring(0, 10) }); 
+                    setEditTxData({ ...tx, date: String(tx.date || getTodayLocal()).substring(0, 10) }); 
                 };
                 const handleCancelEdit = () => { 
                     setEditingTxId(null); 
@@ -7718,7 +7735,8 @@
                         });
                         if (res.ok) { 
                             const data = await res.json(); 
-                            setTransactions(transactions.map(t => t.id === editingTxId ? data.transaction : t)); 
+                            if (data.transactions) setTransactions(data.transactions);
+                            else setTransactions(transactions.map(t => t.id === editingTxId ? data.transaction : t)); 
                             setEditingTxId(null); 
                             setEditTxData(null); 
                         }
@@ -7733,7 +7751,9 @@
                     try {
                         const res = await fetch(`/api/transactions/${id}`, { method: 'DELETE' });
                         if (res.ok) { 
-                            setTransactions(transactions.filter(t => t.id !== id)); 
+                            const data = await res.json().catch(() => ({}));
+                            if (data.transactions) setTransactions(data.transactions);
+                            else setTransactions(transactions.filter(t => t.id !== id)); 
                         }
                     } catch (e) { 
                         console.error(e); 
@@ -7741,11 +7761,12 @@
                     }
                 };
 
-                // Assegura lista de contas conhecidas com TikTok Shop incluído
+                // Assegura lista de contas conhecidas com Mercado Pago, Shopee 02 e TikTok Shop incluídos
                 const resolvedAccounts = useMemo(() => {
                     const baseAccounts = [
                         { id: 'caixa-principal', name: 'Conta Bancária Principal', type: 'bank', color: '#10b981', icon: 'building' },
                         { id: 'mercado-pago', name: 'Mercado Pago (Mercado Livre)', type: 'wallet', color: '#0ea5e9', icon: 'shopping-bag' },
+                        { id: 'shopee-wallet', name: 'Shopee 02', type: 'wallet', color: '#EE4D2D', icon: 'store' },
                         { id: 'tiktok-shop', name: 'TikTok Shop', type: 'wallet', color: '#fe0979', icon: 'music-2' }
                     ];
                     const map = new Map();
@@ -7760,6 +7781,24 @@
                 }, [accounts]);
 
                 const validStatuses = ['Pago', 'Enviado', 'Entregue'];
+
+                // Helper unificado de taxa/frete real por venda (usa o mesmo motor preciso do Dashboard + taxas reais do Bling)
+                const getSaleWalletBreakdown = (s) => {
+                    const g = parseFloat(s.grossValue) || 0;
+                    const disc = parseFloat(s.discount) || 0;
+                    if (typeof computeSaleFinancials === 'function') {
+                        const fin = computeSaleFinancials(s);
+                        const f = fin.fees || 0;
+                        const sh = fin.shippingApplied || 0;
+                        return { gross: g, fees: f, shipping: sh, discount: disc, net: Math.max(0, g - f - sh - disc) };
+                    }
+                    const c = channels.find(ch => ch.id === s.channelId);
+                    const qty = s.quantity || 1;
+                    const fixedFee = (c && (c.id.startsWith('ml') || c.name?.toLowerCase().includes('mercado')) && g >= 79) ? 0 : (c?.fixedFee || 0);
+                    const f = parseFloat(s.blingFee) > 0 ? parseFloat(s.blingFee) : (c ? (g * ((c.commission || 0) / 100)) + (fixedFee * qty) : 0);
+                    const sh = parseFloat(s.blingShipping) > 0 ? parseFloat(s.blingShipping) : (parseFloat(s.shipping) || 0);
+                    return { gross: g, fees: f, shipping: sh, discount: disc, net: Math.max(0, g - f - sh - disc) };
+                };
 
                 // Função para calcular faturamento bruto, taxas, frete e faturamento líquido
                 const computeChannelMetrics = (chIds, period = 'ALL') => {
@@ -7779,14 +7818,11 @@
                     let net = 0;
 
                     channelSales.forEach(s => {
-                        const c = channels.find(ch => ch.id === s.channelId);
-                        const g = parseFloat(s.grossValue) || 0;
-                        const f = c ? (g * ((c.commission || 0) / 100)) + (c.fixedFee || 0) : 0;
-                        const sh = parseFloat(s.shipping) || 0;
-                        gross += g;
-                        fees += f;
-                        shipping += sh;
-                        net += (g - f - sh);
+                        const b = getSaleWalletBreakdown(s);
+                        gross += b.gross;
+                        fees += b.fees;
+                        shipping += b.shipping;
+                        net += b.net;
                     });
 
                     return {
@@ -7800,14 +7836,16 @@
                 };
 
                 // Totais Acumulados (Histórico Completo para Saldo Real de Caixa)
-                const mlAll = useMemo(() => computeChannelMetrics(['ml1', 'ml2'], 'ALL'), [sales, channels]);
-                const tiktokAll = useMemo(() => computeChannelMetrics(['tiktok'], 'ALL'), [sales, channels]);
-                const diretaAll = useMemo(() => computeChannelMetrics(['direta'], 'ALL'), [sales, channels]);
+                const mlAll = useMemo(() => computeChannelMetrics(['ml1', 'ml2'], 'ALL'), [sales, channels, products]);
+                const shopeeAll = useMemo(() => computeChannelMetrics(['shopee'], 'ALL'), [sales, channels, products]);
+                const tiktokAll = useMemo(() => computeChannelMetrics(['tiktok'], 'ALL'), [sales, channels, products]);
+                const diretaAll = useMemo(() => computeChannelMetrics(['direta'], 'ALL'), [sales, channels, products]);
 
                 // Totais do Período Selecionado (para Análise de Faturamento)
-                const mlPeriod = useMemo(() => computeChannelMetrics(['ml1', 'ml2'], viewPeriod), [sales, channels, viewPeriod]);
-                const tiktokPeriod = useMemo(() => computeChannelMetrics(['tiktok'], viewPeriod), [sales, channels, viewPeriod]);
-                const diretaPeriod = useMemo(() => computeChannelMetrics(['direta'], viewPeriod), [sales, channels, viewPeriod]);
+                const mlPeriod = useMemo(() => computeChannelMetrics(['ml1', 'ml2'], viewPeriod), [sales, channels, products, viewPeriod]);
+                const shopeePeriod = useMemo(() => computeChannelMetrics(['shopee'], viewPeriod), [sales, channels, products, viewPeriod]);
+                const tiktokPeriod = useMemo(() => computeChannelMetrics(['tiktok'], viewPeriod), [sales, channels, products, viewPeriod]);
+                const diretaPeriod = useMemo(() => computeChannelMetrics(['direta'], viewPeriod), [sales, channels, products, viewPeriod]);
 
                 // Movimentações financeiras por conta
                 const getAccountTransfers = (accId) => {
@@ -7817,23 +7855,26 @@
                 };
 
                 const mpTx = useMemo(() => getAccountTransfers('mercado-pago'), [transactions]);
+                const shopeeTx = useMemo(() => getAccountTransfers('shopee-wallet'), [transactions]);
                 const tiktokTx = useMemo(() => getAccountTransfers('tiktok-shop'), [transactions]);
                 const bankTx = useMemo(() => getAccountTransfers('caixa-principal'), [transactions]);
 
                 // Saldos Reais Disponíveis em Carteira / Banco
                 const mpBalance = mlAll.net + mpTx.in - mpTx.out;
+                const shopeeBalance = shopeeAll.net + shopeeTx.in - shopeeTx.out;
                 const tiktokBalance = tiktokAll.net + tiktokTx.in - tiktokTx.out;
                 const bankBalance = diretaAll.net + bankTx.in - bankTx.out;
-                const totalBalance = mpBalance + tiktokBalance + bankBalance;
+                const totalBalance = mpBalance + shopeeBalance + tiktokBalance + bankBalance;
 
                 // Auxiliar para abrir modal de transferência já configurado
                 const openTransferModal = (fromAcc = 'mercado-pago', toAcc = 'caixa-principal') => {
                     let defaultDesc = 'Repasse de Saldo de Vendas';
                     if (fromAcc === 'tiktok-shop') defaultDesc = 'Repasse de Vendas TikTok Shop';
+                    if (fromAcc === 'shopee-wallet') defaultDesc = 'Repasse de Vendas Shopee 02';
                     if (fromAcc === 'mercado-pago') defaultDesc = 'Repasse de Vendas Mercado Pago';
                     setTransferData({
                         amount: '',
-                        date: new Date().toISOString().substring(0, 10),
+                        date: getTodayLocal(),
                         from: fromAcc,
                         to: toAcc,
                         description: defaultDesc
@@ -7982,8 +8023,8 @@
                             </div>
                         </div>
 
-                        {/* 4 Cards Principais de Liquidez com Ícones Informativos */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                        {/* 5 Cards Principais de Liquidez com Ícones Informativos */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                             {/* Card 1: Saldo Consolidado */}
                             <div className="glass-panel p-5 rounded-2xl border border-white/10 relative group shadow-lg hover:border-white/20 transition-all">
                                 <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
@@ -8020,6 +8061,12 @@
                                                     <span className="font-bold text-white">{formatBRL(mpBalance)}</span>
                                                 </div>
                                                 <div className="flex justify-between items-center py-1.5 px-2 rounded bg-white/5">
+                                                    <span className="text-orange-400 font-semibold flex items-center gap-1.5">
+                                                        <span className="w-2 h-2 rounded-full bg-[#EE4D2D]"></span> Shopee 02:
+                                                    </span>
+                                                    <span className="font-bold text-white">{formatBRL(shopeeBalance)}</span>
+                                                </div>
+                                                <div className="flex justify-between items-center py-1.5 px-2 rounded bg-white/5">
                                                     <span className="text-pink-400 font-semibold flex items-center gap-1.5">
                                                         <span className="w-2 h-2 rounded-full bg-[#fe0979]"></span> TikTok Shop:
                                                     </span>
@@ -8039,12 +8086,12 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div className="text-3xl font-black text-white mt-1 relative z-10">
+                                <div className="text-2xl font-black text-white mt-1 relative z-10">
                                     {formatBRL(totalBalance)}
                                 </div>
                                 <div className="flex items-center gap-1.5 mt-3 text-[11px] text-gray-400 relative z-10">
                                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                                    <span>Soma de Banco + MP + TikTok</span>
+                                    <span>Banco + MP + Shopee + TikTok</span>
                                 </div>
                             </div>
 
@@ -8125,6 +8172,73 @@
                                 </div>
                             </div>
 
+                            {/* Card 2B: Shopee 02 */}
+                            <div className="glass-panel p-5 rounded-2xl border border-orange-500/30 relative group shadow-lg bg-gradient-to-br from-orange-950/20 to-transparent hover:border-orange-500/50 transition-all">
+                                <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
+                                    <div className="absolute top-0 right-0 p-3 opacity-10 group-hover:opacity-25 transition-all text-[#EE4D2D]">
+                                        <i data-lucide="store" className="w-20 h-20"></i>
+                                    </div>
+                                </div>
+                                <div className="flex justify-between items-start relative z-20">
+                                    <div className="flex items-center gap-1.5">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-orange-400 flex items-center gap-1.5">
+                                            <span className="w-2 h-2 rounded-full bg-[#EE4D2D]"></span> Shopee 02
+                                        </span>
+                                        <div className="relative group/info">
+                                            <button 
+                                                type="button"
+                                                onClick={() => setActiveInfoTooltip(activeInfoTooltip === 'shopee' ? null : 'shopee')}
+                                                className="text-orange-400/70 hover:text-orange-300 p-0.5 rounded hover:bg-orange-500/10 transition-colors cursor-pointer"
+                                            >
+                                                <i data-lucide="info" className="w-3.5 h-3.5"></i>
+                                            </button>
+                                            <div className={`absolute top-full left-0 mt-2 w-80 p-4 bg-[#181822] border border-orange-500/30 rounded-2xl shadow-2xl text-xs z-50 transition-all duration-200 ${activeInfoTooltip === 'shopee' ? 'opacity-100 visible pointer-events-auto' : 'opacity-0 invisible pointer-events-none group-hover/info:opacity-100 group-hover/info:visible group-hover/info:pointer-events-auto'}`}>
+                                                <div className="flex items-center gap-1.5 font-bold text-orange-400 text-sm mb-2 pb-2 border-b border-white/10">
+                                                    <i data-lucide="store" className="w-4 h-4"></i>
+                                                    <span>Cálculo do Saldo Shopee 02</span>
+                                                </div>
+                                                <div className="space-y-1.5 text-[11px]">
+                                                    <div className="flex justify-between text-gray-300">
+                                                        <span>(+) Vendas Brutas ({shopeeAll.count} pedidos):</span>
+                                                        <span className="font-semibold text-white">{formatBRL(shopeeAll.gross)}</span>
+                                                    </div>
+                                                    <div className="flex justify-between text-rose-400">
+                                                        <span>(-) Taxas Shopee:</span>
+                                                        <span className="font-semibold">-{formatBRL(shopeeAll.fees)}</span>
+                                                    </div>
+                                                    <div className="flex justify-between text-emerald-400 font-bold py-1 px-2 rounded bg-emerald-500/10 border border-emerald-500/20">
+                                                        <span>(=) Líquido Shopee:</span>
+                                                        <span>+{formatBRL(shopeeAll.net)}</span>
+                                                    </div>
+                                                    <div className="flex justify-between text-rose-400 pt-1">
+                                                        <span>(-) Repasses / Saídas:</span>
+                                                        <span className="font-semibold">-{formatBRL(shopeeTx.out)}</span>
+                                                    </div>
+                                                    <div className="flex justify-between pt-2 mt-2 border-t border-white/10 font-black text-xs">
+                                                        <span className="text-white">Saldo em Carteira:</span>
+                                                        <span className="text-orange-400 text-sm">{formatBRL(shopeeBalance)}</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <button 
+                                        onClick={() => openTransferModal('shopee-wallet', 'caixa-principal')}
+                                        className="text-[10px] bg-orange-500/20 hover:bg-orange-500/40 text-orange-300 font-bold px-2 py-0.5 rounded transition-all flex items-center gap-1"
+                                        title="Sacar para Conta Bancária"
+                                    >
+                                        <i data-lucide="arrow-right" className="w-3 h-3"></i> Repassar
+                                    </button>
+                                </div>
+                                <div className="text-2xl font-black text-white mt-1 relative z-10">
+                                    {formatBRL(shopeeBalance)}
+                                </div>
+                                <div className="mt-3 pt-2 border-t border-white/5 flex justify-between items-center text-[11px] relative z-10">
+                                    <span className="text-gray-400">Fat. Líquido ({viewPeriod === 'ALL' ? 'Total' : viewPeriod}):</span>
+                                    <span className="text-orange-300 font-bold">{formatBRL(shopeePeriod.net)}</span>
+                                </div>
+                            </div>
+
                             {/* Card 3: TikTok Shop */}
                             <div className="glass-panel p-5 rounded-2xl border border-pink-500/30 relative group shadow-lg bg-gradient-to-br from-pink-950/20 to-transparent hover:border-pink-500/50 transition-all">
                                 <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
@@ -8162,7 +8276,7 @@
                                                         <span className="font-semibold text-white">{formatBRL(tiktokAll.gross)}</span>
                                                     </div>
                                                     <div className="flex justify-between items-center text-rose-400">
-                                                        <span>(-) Taxa do TikTok Shop (5%):</span>
+                                                        <span>(-) Taxas TikTok + Afiliados:</span>
                                                         <span className="font-semibold">-{formatBRL(tiktokAll.fees)}</span>
                                                     </div>
                                                     <div className="flex justify-between items-center text-rose-400">
@@ -8239,10 +8353,10 @@
                                                         <span className="font-semibold text-emerald-400">+{formatBRL(diretaAll.net)}</span>
                                                     </div>
                                                     <div className="flex justify-between items-center text-gray-400 text-[10px] pl-2">
-                                                        <span>(8 pedidos balcão faturados fora dos canais)</span>
+                                                        <span>({diretaAll.count} pedidos diretos faturados fora dos canais)</span>
                                                     </div>
                                                     <div className="flex justify-between items-center text-blue-300 pt-1">
-                                                        <span>(+) Repasses Recebidos (MP + TikTok):</span>
+                                                        <span>(+) Repasses & Entradas (MP + Shopee + TikTok):</span>
                                                         <span className="font-semibold">+{formatBRL(bankTx.in)}</span>
                                                     </div>
                                                     <div className="flex justify-between items-center text-rose-400">
@@ -8426,6 +8540,12 @@
                                         <i data-lucide="shopping-bag" className="w-4 h-4"></i> Auditoria Vendas ML ({mlPeriod.count})
                                     </button>
                                     <button 
+                                        onClick={() => setActiveSubTab('shopee-sales')}
+                                        className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeSubTab === 'shopee-sales' ? 'bg-[#EE4D2D] text-white shadow-lg' : 'bg-white/5 text-gray-400 hover:text-white'}`}
+                                    >
+                                        <i data-lucide="store" className="w-4 h-4"></i> Auditoria Vendas Shopee ({shopeePeriod.count})
+                                    </button>
+                                    <button 
                                         onClick={() => setActiveSubTab('tiktok-sales')}
                                         className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${activeSubTab === 'tiktok-sales' ? 'bg-[#fe0979] text-white shadow-lg' : 'bg-white/5 text-gray-400 hover:text-white'}`}
                                     >
@@ -8525,6 +8645,7 @@
                                                     // Badge color por conta
                                                     let badgeStyle = "bg-white/5 text-gray-300 border-white/10";
                                                     if (t.accountId === 'mercado-pago') badgeStyle = "bg-blue-500/10 text-blue-400 border-blue-500/20";
+                                                    if (t.accountId === 'shopee-wallet') badgeStyle = "bg-orange-500/10 text-orange-400 border-orange-500/20";
                                                     if (t.accountId === 'tiktok-shop') badgeStyle = "bg-pink-500/10 text-pink-400 border-pink-500/20";
                                                     if (t.accountId === 'caixa-principal') badgeStyle = "bg-emerald-500/10 text-emerald-400 border-emerald-500/20";
 
@@ -8583,21 +8704,17 @@
                                                 <tr><td colSpan="8" className="text-center py-8 text-gray-500">Nenhuma venda de Mercado Livre no período.</td></tr>
                                             ) : (
                                                 mlPeriod.sales.slice(0, 100).map((sale, i) => {
-                                                    const c = channels.find(ch => ch.id === sale.channelId);
-                                                    const g = parseFloat(sale.grossValue) || 0;
-                                                    const f = c ? (g * ((c.commission || 0) / 100)) + (c.fixedFee || 0) : 0;
-                                                    const sh = parseFloat(sale.shipping) || 0;
-                                                    const net = g - f - sh;
+                                                    const bd = getSaleWalletBreakdown(sale);
                                                     return (
                                                         <tr key={sale.id || i} className="border-b border-white/5 hover:bg-white/5 transition-colors">
                                                             <td className="py-2.5 text-gray-400 font-mono">{sale.date ? sale.date.substring(0, 10) : '-'}</td>
                                                             <td className="py-2.5 text-white font-mono">{sale.id}</td>
                                                             <td className="py-2.5 text-gray-300 max-w-xs truncate">{getProductName(sale.productId)}</td>
                                                             <td className="py-2.5 text-center text-gray-400">{sale.quantity || 1}</td>
-                                                            <td className="py-2.5 text-right font-medium text-white">{formatBRL(g)}</td>
-                                                            <td className="py-2.5 text-right text-rose-400">-{formatBRL(f)}</td>
-                                                            <td className="py-2.5 text-right text-rose-400">{sh > 0 ? `-${formatBRL(sh)}` : 'R$ 0,00'}</td>
-                                                            <td className="py-2.5 text-right font-bold text-emerald-400">+{formatBRL(net)}</td>
+                                                            <td className="py-2.5 text-right font-medium text-white">{formatBRL(bd.gross)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">-{formatBRL(bd.fees)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">{bd.shipping > 0 ? `-${formatBRL(bd.shipping)}` : 'R$ 0,00'}</td>
+                                                            <td className="py-2.5 text-right font-bold text-emerald-400">+{formatBRL(bd.net)}</td>
                                                         </tr>
                                                     );
                                                 })
@@ -8612,6 +8729,47 @@
                                 </div>
                             )}
 
+                            {/* Conteúdo 2B: Auditoria de Vendas Shopee 02 */}
+                            {activeSubTab === 'shopee-sales' && (
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left border-collapse text-xs">
+                                        <thead>
+                                            <tr className="border-b border-white/5 text-gray-400 uppercase tracking-wider">
+                                                <th className="pb-3 font-semibold">Data</th>
+                                                <th className="pb-3 font-semibold">Pedido / ID Shopee</th>
+                                                <th className="pb-3 font-semibold">Produto</th>
+                                                <th className="pb-3 font-semibold text-center">Qtd</th>
+                                                <th className="pb-3 font-semibold text-right">Bruto</th>
+                                                <th className="pb-3 font-semibold text-right">Taxa Shopee</th>
+                                                <th className="pb-3 font-semibold text-right">Frete</th>
+                                                <th className="pb-3 font-semibold text-right">Líquido Creditado</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {shopeePeriod.sales.length === 0 ? (
+                                                <tr><td colSpan="8" className="text-center py-8 text-gray-500">Nenhuma venda de Shopee 02 no período.</td></tr>
+                                            ) : (
+                                                shopeePeriod.sales.slice(0, 100).map((sale, i) => {
+                                                    const bd = getSaleWalletBreakdown(sale);
+                                                    return (
+                                                        <tr key={sale.id || i} className="border-b border-white/5 hover:bg-white/5 transition-colors">
+                                                            <td className="py-2.5 text-gray-400 font-mono">{sale.date ? sale.date.substring(0, 10) : '-'}</td>
+                                                            <td className="py-2.5 text-white font-mono">{sale.externalId || sale.id}</td>
+                                                            <td className="py-2.5 text-gray-300 max-w-xs truncate">{getProductName(sale.productId)}</td>
+                                                            <td className="py-2.5 text-center text-gray-400">{sale.quantity || 1}</td>
+                                                            <td className="py-2.5 text-right font-medium text-white">{formatBRL(bd.gross)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">-{formatBRL(bd.fees)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">{bd.shipping > 0 ? `-${formatBRL(bd.shipping)}` : 'R$ 0,00'}</td>
+                                                            <td className="py-2.5 text-right font-bold text-emerald-400">+{formatBRL(bd.net)}</td>
+                                                        </tr>
+                                                    );
+                                                })
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+
                             {/* Conteúdo 3: Auditoria de Vendas TikTok Shop */}
                             {activeSubTab === 'tiktok-sales' && (
                                 <div className="overflow-x-auto">
@@ -8623,7 +8781,7 @@
                                                 <th className="pb-3 font-semibold">Produto / Observação</th>
                                                 <th className="pb-3 font-semibold text-center">Qtd</th>
                                                 <th className="pb-3 font-semibold text-right">Bruto</th>
-                                                <th className="pb-3 font-semibold text-right">Taxa (5%)</th>
+                                                <th className="pb-3 font-semibold text-right">Taxas + Afiliado</th>
                                                 <th className="pb-3 font-semibold text-right">Frete</th>
                                                 <th className="pb-3 font-semibold text-right">Líquido Creditado</th>
                                             </tr>
@@ -8633,11 +8791,7 @@
                                                 <tr><td colSpan="8" className="text-center py-8 text-gray-500">Nenhuma venda de TikTok Shop no período.</td></tr>
                                             ) : (
                                                 tiktokPeriod.sales.slice(0, 100).map((sale, i) => {
-                                                    const c = channels.find(ch => ch.id === sale.channelId);
-                                                    const g = parseFloat(sale.grossValue) || 0;
-                                                    const f = c ? (g * ((c.commission || 0) / 100)) + (c.fixedFee || 0) : 0;
-                                                    const sh = parseFloat(sale.shipping) || 0;
-                                                    const net = g - f - sh;
+                                                    const bd = getSaleWalletBreakdown(sale);
                                                     return (
                                                         <tr key={sale.id || i} className="border-b border-white/5 hover:bg-white/5 transition-colors">
                                                             <td className="py-2.5 text-gray-400 font-mono">{sale.date ? sale.date.substring(0, 10) : '-'}</td>
@@ -8646,10 +8800,10 @@
                                                                 {sale.notes ? sale.notes.split('|')[1] || sale.notes : getProductName(sale.productId)}
                                                             </td>
                                                             <td className="py-2.5 text-center text-gray-400">{sale.quantity || 1}</td>
-                                                            <td className="py-2.5 text-right font-medium text-white">{formatBRL(g)}</td>
-                                                            <td className="py-2.5 text-right text-rose-400">-{formatBRL(f)}</td>
-                                                            <td className="py-2.5 text-right text-rose-400">{sh > 0 ? `-${formatBRL(sh)}` : 'R$ 0,00'}</td>
-                                                            <td className="py-2.5 text-right font-bold text-emerald-400">+{formatBRL(net)}</td>
+                                                            <td className="py-2.5 text-right font-medium text-white">{formatBRL(bd.gross)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">-{formatBRL(bd.fees)}</td>
+                                                            <td className="py-2.5 text-right text-rose-400">{bd.shipping > 0 ? `-${formatBRL(bd.shipping)}` : 'R$ 0,00'}</td>
+                                                            <td className="py-2.5 text-right font-bold text-emerald-400">+{formatBRL(bd.net)}</td>
                                                         </tr>
                                                     );
                                                 })
@@ -8815,15 +8969,36 @@
 
 
             // --- ABA 8: DESPESAS ADMINISTRATIVAS ---
-            function ExpensesView({ expenses, setExpenses, selectedMonth, monthlyClosings = [], accounts = [], transactions = [], setTransactions }) {
+            function ExpensesView({ expenses, setExpenses, selectedMonth, setSelectedMonth, monthlyClosings = [], accounts = [], transactions = [], setTransactions }) {
+                const getTodayLocal = () => {
+                    const n = new Date();
+                    return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
+                };
+                const resolvedAccounts = useMemo(() => {
+                    const base = [
+                        { id: 'caixa-principal', name: 'Conta Bancária Principal' },
+                        { id: 'mercado-pago', name: 'Mercado Pago (Mercado Livre)' },
+                        { id: 'shopee-wallet', name: 'Shopee 02' },
+                        { id: 'tiktok-shop', name: 'TikTok Shop' }
+                    ];
+                    const map = new Map(base.map(a => [a.id, a]));
+                    (accounts || []).forEach(a => {
+                        if (a && a.id) map.set(a.id, { ...map.get(a.id), ...a });
+                    });
+                    return Array.from(map.values());
+                }, [accounts]);
+
                 const [isAdding, setIsAdding] = useState(false);
+                const [isSaving, setIsSaving] = useState(false);
+                const [saveFeedback, setSaveFeedback] = useState('');
                 const [newExpense, setNewExpense] = useState({
                     name: '',
                     category: 'Agua', // Agua, Luz, Telefone, Contador, Outros
                     value: '',
-                    dueDate: '',
-                    status: 'Pendente',
-                    competency: selectedMonth // Prefills with active dashboard filter month
+                    dueDate: getTodayLocal(),
+                    status: 'Pago',
+                    competency: selectedMonth,
+                    accountId: 'caixa-principal'
                 });
 
                 const isClosed = (comp) => {
@@ -8835,64 +9010,94 @@
                     setNewExpense(prev => ({ ...prev, competency: selectedMonth }));
                 }, [selectedMonth]);
 
-                const handleSaveExpense = (e) => {
+                const handleSaveExpense = async (e) => {
                     e.preventDefault();
-                    if (isClosed(newExpense.competency)) {
-                        alert(`Atenção: O mês de competência ${newExpense.competency} já está fechado e não pode receber novos lançamentos.`);
+                    if (isSaving) return;
+                    const parsedVal = parseFloat(newExpense.value);
+                    if (!newExpense.name.trim() || isNaN(parsedVal) || parsedVal <= 0) {
+                        alert('Informe uma descrição e um valor válido para a despesa.');
                         return;
                     }
-                    const exp = {
-                        id: 'exp' + (expenses.length + 1) + Date.now().toString().slice(-2),
-                        name: newExpense.name,
-                        category: newExpense.category,
-                        value: parseFloat(newExpense.value),
-                        dueDate: newExpense.dueDate,
-                        status: newExpense.status,
-                        competency: newExpense.competency,
-                        accountId: newExpense.accountId
-                    };
-                    mutateServer('expenses', 'add', exp);
-                    setExpenses([...expenses, exp]);
-                    
-                    const tx = {
-                        id: 'tx' + Date.now(),
-                        date: newExpense.dueDate,
-                        description: `Despesa: ${newExpense.name}`,
-                        type: 'OUT',
-                        amount: parseFloat(newExpense.value),
-                        accountId: newExpense.accountId || 'caixa-principal',
-                        category: 'Despesa Administrativa'
-                    };
-                    if (setTransactions) setTransactions(prev => [tx, ...prev]);
+                    const targetCompetency = newExpense.competency || (newExpense.dueDate ? newExpense.dueDate.substring(0, 7) : selectedMonth);
+                    if (isClosed(targetCompetency)) {
+                        alert(`Atenção: O mês de competência ${targetCompetency} já está fechado e não pode receber novos lançamentos.`);
+                        return;
+                    }
 
-                    setIsAdding(false);
-                    setNewExpense({ name: '', category: 'Agua', value: '', dueDate: '', status: 'Pendente', competency: selectedMonth, accountId: 'caixa-principal' });
+                    setIsSaving(true);
+                    try {
+                        const exp = {
+                            id: 'exp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                            name: newExpense.name.trim(),
+                            category: newExpense.category,
+                            value: parseFloat(parsedVal.toFixed(2)),
+                            dueDate: newExpense.dueDate || getTodayLocal(),
+                            status: newExpense.status || 'Pago',
+                            competency: targetCompetency,
+                            accountId: newExpense.accountId || 'caixa-principal'
+                        };
+
+                        const res = await mutateServer('expenses', 'add', exp);
+                        if (res && res.success) {
+                            if (Array.isArray(res.expenses)) setExpenses(res.expenses);
+                            else setExpenses(prev => [...prev, exp]);
+                            if (Array.isArray(res.transactions) && setTransactions) {
+                                setTransactions(res.transactions);
+                            }
+                            if (setSelectedMonth && targetCompetency !== selectedMonth) {
+                                setSelectedMonth(targetCompetency);
+                            }
+                            setSaveFeedback(`✅ Despesa "${exp.name}" salva com sucesso${exp.status === 'Pago' ? ' e lançada no Caixa!' : '!'}`);
+                            setTimeout(() => setSaveFeedback(''), 5000);
+                            setIsAdding(false);
+                            setNewExpense({ name: '', category: 'Agua', value: '', dueDate: getTodayLocal(), status: 'Pago', competency: targetCompetency, accountId: exp.accountId });
+                        } else {
+                            alert(`Erro ao salvar despesa no servidor: ${res?.error || 'tente novamente.'}`);
+                        }
+                    } finally {
+                        setIsSaving(false);
+                    }
                 };
 
-                const handleDelete = (id) => {
+                const handleDelete = async (id) => {
                     const exp = expenses.find(e => e.id === id);
                     if (exp && isClosed(exp.competency)) {
                         alert("Atenção: Esta despesa pertence a um mês fechado e não pode ser excluída.");
                         return;
                     }
-                    if (confirm("Deseja realmente remover esta despesa?")) {
-                        mutateServer('expenses', 'delete', null, id);
-                        setExpenses(expenses.filter(e => e.id !== id));
+                    if (confirm("Deseja realmente remover esta despesa? (A saída vinculada no Caixa também será estornada)")) {
+                        const res = await mutateServer('expenses', 'delete', null, id);
+                        if (res && res.success) {
+                            if (Array.isArray(res.expenses)) setExpenses(res.expenses);
+                            else setExpenses(expenses.filter(e => e.id !== id));
+                            if (Array.isArray(res.transactions) && setTransactions) setTransactions(res.transactions);
+                        } else {
+                            alert(`Erro ao excluir despesa: ${res?.error || 'tente novamente.'}`);
+                        }
                     }
                 };
 
-                const toggleStatus = (id) => {
+                const toggleStatus = async (id) => {
                     const exp = expenses.find(e => e.id === id);
                     if (exp && isClosed(exp.competency)) {
                         alert("Atenção: Esta despesa pertence a um mês fechado e não pode ser alterada.");
                         return;
                     }
-                    mutateServer('expenses', 'toggleStatus', null, id);
-                    setExpenses(expenses.map(e => e.id === id ? { ...e, status: e.status === 'Pago' ? 'Pendente' : 'Pago' } : e));
+                    const res = await mutateServer('expenses', 'toggleStatus', null, id);
+                    if (res && res.success) {
+                        if (Array.isArray(res.expenses)) setExpenses(res.expenses);
+                        else setExpenses(expenses.map(e => e.id === id ? { ...e, status: e.status === 'Pago' ? 'Pendente' : 'Pago' } : e));
+                        if (Array.isArray(res.transactions) && setTransactions) setTransactions(res.transactions);
+                    } else {
+                        alert(`Erro ao atualizar status da despesa: ${res?.error || 'tente novamente.'}`);
+                    }
                 };
 
-                // Filtro por Competência
-                const filteredExpenses = expenses.filter(e => e.competency === selectedMonth && e.category !== 'Matéria-Prima');
+                // Filtro por Competência (normaliza competência via competency ou dueDate)
+                const filteredExpenses = expenses.filter(e => {
+                    const comp = e.competency || (e.dueDate ? String(e.dueDate).substring(0, 7) : '');
+                    return comp === selectedMonth && e.category !== 'Matéria-Prima';
+                });
 
                 // Cálculos das Despesas do Mês Filtrado
                 const totalExpensesValue = filteredExpenses.reduce((acc, curr) => acc + curr.value, 0);
@@ -8941,12 +9146,18 @@
                             </div>
                         </div>
 
+                        {saveFeedback && (
+                            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm font-bold animate-fade-in">
+                                {saveFeedback}
+                            </div>
+                        )}
+
                         {isAdding && (
                             <form onSubmit={handleSaveExpense} className="glass-panel border border-white/15 rounded-2xl p-6 grid grid-cols-1 md:grid-cols-4 gap-4 animate-fade-in shadow-2xl">
                                 <div className="md:col-span-2">
                                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Descrição da Despesa</label>
                                     <input 
-                                        type="text" required placeholder="Ex: Conta de Luz Oficina"
+                                        type="text" required placeholder="Ex: Conta de Água / Luz Oficina"
                                         value={newExpense.name} onChange={e => setNewExpense({...newExpense, name: e.target.value})}
                                         className="w-full bg-[#16161A] border border-brand-borderBg text-white rounded-xl p-3 focus:outline-none focus:border-brand-orange"
                                     />
@@ -8976,7 +9187,10 @@
                                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Data de Vencimento</label>
                                     <input 
                                         type="date" required
-                                        value={newExpense.dueDate} onChange={e => setNewExpense({...newExpense, dueDate: e.target.value})}
+                                        value={newExpense.dueDate} onChange={e => {
+                                            const d = e.target.value;
+                                            setNewExpense(prev => ({ ...prev, dueDate: d, competency: d ? d.substring(0, 7) : prev.competency }));
+                                        }}
                                         className="w-full bg-[#16161A] border border-brand-borderBg text-white rounded-xl p-3 focus:outline-none focus:border-brand-orange text-gray-400"
                                     />
                                 </div>
@@ -8994,21 +9208,21 @@
                                         value={newExpense.status} onChange={e => setNewExpense({...newExpense, status: e.target.value})}
                                         className="w-full bg-[#16161A] border border-brand-borderBg text-white rounded-xl p-3 focus:outline-none focus:border-brand-orange"
                                     >
+                                        <option value="Pago">Pago (debita no Caixa)</option>
                                         <option value="Pendente">Pendente</option>
-                                        <option value="Pago">Pago</option>
                                     </select>
                                 </div>
                                 <div className="md:col-span-2">
                                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Conta de Saída (Caixa)</label>
                                     <select 
-                                        value={newExpense.accountId} onChange={e => setNewExpense({...newExpense, accountId: e.target.value})}
+                                        value={newExpense.accountId || 'caixa-principal'} onChange={e => setNewExpense({...newExpense, accountId: e.target.value})}
                                         className="w-full bg-[#16161A] border border-brand-borderBg text-white rounded-xl p-3 focus:outline-none focus:border-brand-orange"
                                     >
-                                        {accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                                        {resolvedAccounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                                     </select>
                                 </div>
-                                <button type="submit" className="md:col-span-4 btn-gradient py-3.5 rounded-xl text-black font-bold uppercase tracking-wider text-xs md:text-sm mt-4">
-                                    Cadastrar Despesa
+                                <button type="submit" disabled={isSaving} className="md:col-span-4 btn-gradient py-3.5 rounded-xl text-black font-bold uppercase tracking-wider text-xs md:text-sm mt-4 disabled:opacity-50">
+                                    {isSaving ? 'Salvando...' : 'Cadastrar Despesa'}
                                 </button>
                             </form>
                         )}

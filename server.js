@@ -173,6 +173,9 @@ async function readDb() {
     if (!db.accounts.find(a => a.id === 'mercado-pago')) {
         db.accounts.push({ id: 'mercado-pago', name: 'Mercado Pago', type: 'wallet' });
     }
+    if (!db.accounts.find(a => a.id === 'shopee-wallet')) {
+        db.accounts.push({ id: 'shopee-wallet', name: 'Shopee 02', type: 'wallet' });
+    }
     if (!db.accounts.find(a => a.id === 'tiktok-shop')) {
         db.accounts.push({ id: 'tiktok-shop', name: 'TikTok Shop', type: 'wallet' });
     }
@@ -185,8 +188,8 @@ async function readDb() {
 let latestBlingCredentials = null;
 let blingRefreshPromise = null;
 
-// Helper para salvar DB com escrita atômica e backups automáticos rotativos
-async function saveDb(updateData) {
+// Helper para salvar DB com escrita atômica (opcionalmente salvando apenas os campos alterados via partialFields)
+async function saveDb(updateData, partialFields = null) {
     if (latestBlingCredentials && updateData && updateData.credentials && updateData.credentials.bling) {
         const incomingExp = updateData.credentials.bling.expiresAt || 0;
         const latestExp = latestBlingCredentials.expiresAt || 0;
@@ -198,7 +201,17 @@ async function saveDb(updateData) {
     try {
         if (sysCol) {
             const { _id, ...dataToSave } = updateData;
-            await sysCol.updateOne({_id: 'main'}, {$set: dataToSave}, {upsert: true});
+            if (Array.isArray(partialFields) && partialFields.length > 0) {
+                const subset = {};
+                for (const key of partialFields) {
+                    if (dataToSave[key] !== undefined) subset[key] = dataToSave[key];
+                }
+                if (Object.keys(subset).length > 0) {
+                    await sysCol.updateOne({_id: 'main'}, {$set: subset}, {upsert: true});
+                }
+            } else {
+                await sysCol.updateOne({_id: 'main'}, {$set: dataToSave}, {upsert: true});
+            }
             savedToMongo = true;
         } else {
             throw new Error("Conexão com MongoDB não estabelecida.");
@@ -405,6 +418,39 @@ app.post('/api/mutate', async (req, res) => {
             }
             
             if (action === 'add') {
+                if (collection === 'expenses' && payload) {
+                    const safeExp = {
+                        ...payload,
+                        id: payload.id || `exp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                        value: parseFloat(payload.value) || 0,
+                        accountId: payload.accountId || 'caixa-principal',
+                        competency: payload.competency || (payload.dueDate ? String(payload.dueDate).slice(0, 7) : new Date().toISOString().slice(0, 7)),
+                        status: payload.status || 'Pendente'
+                    };
+                    if (!db.expenses.some(e => e.id === safeExp.id)) {
+                        db.expenses.push(safeExp);
+                    }
+                    // Se já foi lançada como Paga, registra automaticamente a saída no Caixa
+                    if (safeExp.status === 'Pago' && safeExp.value > 0) {
+                        db.transactions = db.transactions || [];
+                        const txId = `tx_exp_${safeExp.id}`;
+                        if (!db.transactions.some(t => t.id === txId || t.expenseId === safeExp.id)) {
+                            db.transactions.unshift({
+                                id: txId,
+                                expenseId: safeExp.id,
+                                date: safeExp.dueDate || new Date().toISOString().slice(0, 10),
+                                description: `Despesa: ${safeExp.name || safeExp.description || safeExp.category}`,
+                                type: 'OUT',
+                                amount: safeExp.value,
+                                accountId: safeExp.accountId,
+                                category: safeExp.category || 'Despesa Administrativa'
+                            });
+                        }
+                    }
+                    await saveDb(db, ['expenses', 'transactions']);
+                    return res.json({ success: true, expense: safeExp, expenses: db.expenses, transactions: db.transactions });
+                }
+
                 db[collection].push(payload);
                 
                 // Extra logic for manual sales
@@ -451,6 +497,11 @@ app.post('/api/mutate', async (req, res) => {
                 }
             } else if (action === 'delete') {
                 db[collection] = db[collection].filter(item => item.id !== id);
+                if (collection === 'expenses') {
+                    db.transactions = (db.transactions || []).filter(t => t.expenseId !== id && t.id !== `tx_exp_${id}`);
+                    await saveDb(db, ['expenses', 'transactions']);
+                    return res.json({ success: true, expenses: db.expenses, transactions: db.transactions });
+                }
             }
 
             // Exceção de cancelamento de venda (muda status e devolve/retira estoque)
@@ -490,10 +541,39 @@ app.post('/api/mutate', async (req, res) => {
                 });
             }
             if (action === 'toggleStatus' && collection === 'expenses') {
-                db.expenses = db.expenses.map(e => e.id === id ? { ...e, status: e.status === 'Pago' ? 'Pendente' : 'Pago' } : e);
+                let toggledExp = null;
+                db.expenses = db.expenses.map(e => {
+                    if (e.id === id) {
+                        toggledExp = { ...e, status: e.status === 'Pago' ? 'Pendente' : 'Pago' };
+                        return toggledExp;
+                    }
+                    return e;
+                });
+                db.transactions = db.transactions || [];
+                if (toggledExp) {
+                    const txId = `tx_exp_${toggledExp.id}`;
+                    if (toggledExp.status === 'Pago') {
+                        if (!db.transactions.some(t => t.id === txId || t.expenseId === toggledExp.id)) {
+                            db.transactions.unshift({
+                                id: txId,
+                                expenseId: toggledExp.id,
+                                date: toggledExp.dueDate || new Date().toISOString().slice(0, 10),
+                                description: `Despesa: ${toggledExp.name || toggledExp.description || toggledExp.category}`,
+                                type: 'OUT',
+                                amount: parseFloat(toggledExp.value) || 0,
+                                accountId: toggledExp.accountId || 'caixa-principal',
+                                category: toggledExp.category || 'Despesa Administrativa'
+                            });
+                        }
+                    } else {
+                        db.transactions = db.transactions.filter(t => t.id !== txId && t.expenseId !== toggledExp.id);
+                    }
+                }
+                await saveDb(db, ['expenses', 'transactions']);
+                return res.json({ success: true, expenses: db.expenses, transactions: db.transactions });
             }
 
-            await saveDb(db);
+            await saveDb(db, [collection, ...(collection === 'sales' ? ['products', 'filaments'] : [])]);
             res.json({ success: true });
         } catch (e) {
             console.error("Erro no /api/mutate:", e);
@@ -572,7 +652,14 @@ app.post('/api/data', async (req, res) => {
         
         const mergedFilaments = (newData.filaments && newData.filaments.length > 0) ? newData.filaments : currentData.filaments;
         const mergedSuppliers = (newData.suppliers && newData.suppliers.length > 0) ? newData.suppliers : currentData.suppliers;
-        const mergedExpenses = (newData.expenses && newData.expenses.length > 0) ? newData.expenses : currentData.expenses;
+        // Mescla segura de despesas: preserva sempre as despesas do servidor (evita race condition com /api/mutate e auto-refresh)
+        const mergedExpensesMap = new Map((currentData.expenses || []).map(e => [e.id, e]));
+        for (const incExp of (newData.expenses || [])) {
+            if (incExp && incExp.id && !mergedExpensesMap.has(incExp.id)) {
+                mergedExpensesMap.set(incExp.id, incExp);
+            }
+        }
+        const mergedExpenses = Array.from(mergedExpensesMap.values());
 
         // Validar bloqueio de fechamento mensal
         const closedMonths = (currentData.monthlyClosings || []).map(c => c.month);
@@ -1585,8 +1672,8 @@ app.post('/api/transactions', async (req, res) => {
         };
         
         db.transactions.unshift(newTransaction);
-        await saveDb(db);
-        res.json({ success: true, transaction: newTransaction });
+        await saveDb(db, ['transactions']);
+        res.json({ success: true, transaction: newTransaction, transactions: db.transactions });
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Erro ao registrar transação." });
@@ -1625,8 +1712,8 @@ app.post('/api/transactions/transfer', async (req, res) => {
         
         db.transactions.unshift(txOut);
         db.transactions.unshift(txIn);
-        await saveDb(db);
-        res.json({ success: true });
+        await saveDb(db, ['transactions']);
+        res.json({ success: true, transactions: db.transactions });
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Erro ao registrar transferência." });
@@ -1648,12 +1735,13 @@ app.put('/api/transactions/:id', async (req, res) => {
             ...db.transactions[idx],
             date,
             description,
+            type: req.body.type || db.transactions[idx].type,
             amount: parseFloat(amount),
             accountId,
             category: category || 'Outros'
         };
-        await saveDb(db);
-        res.json({ success: true, transaction: db.transactions[idx] });
+        await saveDb(db, ['transactions']);
+        res.json({ success: true, transaction: db.transactions[idx], transactions: db.transactions });
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Erro ao atualizar transação." });
@@ -1668,8 +1756,8 @@ app.delete('/api/transactions/:id', async (req, res) => {
         if (db.transactions.length === initialLen) {
             return res.status(404).json({ error: "Transação não encontrada." });
         }
-        await saveDb(db);
-        res.json({ success: true });
+        await saveDb(db, ['transactions']);
+        res.json({ success: true, transactions: db.transactions });
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: "Erro ao excluir transação." });
@@ -3197,7 +3285,7 @@ async function syncBlingOrdersCore() {
                     message: `Sincronização do Bling concluída: ${newSalesCount} novas vendas importadas, ${updatedCount} atualizadas, ${stockSyncedCount} estoques alinhados (Total de ${orders.length} pedidos no Bling).`
                 });
             }
-            await saveDb(db);
+            await saveDb(db, ['sales', 'products', 'filaments', 'integrationLogs']);
         }
         console.log(`[BLING SYNC] Concluído! ${newSalesCount} novas vendas adicionadas.`);
 
@@ -3302,7 +3390,7 @@ async function syncBlingFinancialAccounts() {
 
         if (expensesImported > 0 || expensesUpdated > 0 || receivablesCount > 0) {
             db.blingFinanceLastSyncAt = new Date().toISOString();
-            await saveDb(db);
+            await saveDb(db, ['expenses', 'blingReceivables', 'blingFinanceLastSyncAt']);
         }
 
         return {
@@ -4294,7 +4382,7 @@ async function runSystemGuardianAudit() {
                 type: 'info',
                 message: `🛡️ [AGENTE GUARDIÃO] Auto-correção concluída: ${fixedStockCount} estoque(s) e ${fixedSalesCount} venda(s) alinhados com o Mercado Livre.`
             });
-            await saveDb(db);
+            await saveDb(db, ['sales', 'products', 'integrationLogs']);
         }
 
         global.lastGuardianReport = {
