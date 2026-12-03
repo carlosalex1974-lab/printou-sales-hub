@@ -10,6 +10,19 @@ import { generateWeeklyAuditData, buildWeeklyAuditHtml, sendWeeklyAuditEmail } f
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// 🔒 FIREWALL ABSOLUTO MERCADO LIVRE (100% SOMENTE LEITURA):
+// Bloqueia fisicamente qualquer PUT/POST/PATCH/DELETE para api.mercadolibre.com (exceto renovação /oauth/token)
+const _originalGlobalFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : (input?.url || '');
+    const method = String(init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
+    if (urlStr.includes('api.mercadolibre.com') && method !== 'GET' && !urlStr.includes('/oauth/token')) {
+        console.error(`🛑 [ML READ-ONLY FIREWALL] BLOQUEADO ${method} em ${urlStr}`);
+        throw new Error(`BLOQUEADO: Alteração (${method}) no Mercado Livre é estritamente proibida sem autorização.`);
+    }
+    return _originalGlobalFetch(input, init);
+};
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 const DB_DIR = path.join(__dirname, 'data');
