@@ -643,6 +643,9 @@ app.post('/api/data', async (req, res) => {
                         if (s.blingDueDate) merged.blingDueDate = s.blingDueDate;
                         merged.blingFeeSynced = true;
                     }
+                    if (s.netReceived !== undefined && inc.netReceived === undefined) {
+                        merged.netReceived = s.netReceived;
+                    }
                     if (s.blingOrderId) merged.blingOrderId = s.blingOrderId;
                     if (s.blingNumero) merged.blingNumero = s.blingNumero;
                     mergedSales.push(merged);

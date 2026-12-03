@@ -1133,9 +1133,21 @@
 
                 const discount = parseFloat(sale.discount) || 0;
                 const safeCost = isNaN(productCostTotal) ? 0 : productCostTotal;
-                const safeFee = isNaN(fee) ? 0 : fee;
-                const safeShipping = isNaN(shipping) ? 0 : shipping;
-                const netProfit = sale.status === 'Cancelado' ? 0 : parseFloat((sale.grossValue - safeFee - safeCost - safeShipping - discount).toFixed(2));
+                const hasManualNetReceived = sale.netReceived !== undefined && sale.netReceived !== null && sale.netReceived !== '' && !isNaN(parseFloat(sale.netReceived));
+
+                let safeFee = isNaN(fee) ? 0 : fee;
+                let safeShipping = isNaN(shipping) ? 0 : shipping;
+                let netReceivedVal;
+
+                if (hasManualNetReceived) {
+                    netReceivedVal = Math.max(0, parseFloat(sale.netReceived));
+                    safeFee = Math.max(0, parseFloat(((parseFloat(sale.grossValue) || 0) - netReceivedVal).toFixed(2)));
+                    safeShipping = 0;
+                } else {
+                    netReceivedVal = Math.max(0, parseFloat(((parseFloat(sale.grossValue) || 0) - safeFee - safeShipping - discount).toFixed(2)));
+                }
+
+                const netProfit = sale.status === 'Cancelado' ? 0 : parseFloat((netReceivedVal - safeCost).toFixed(2));
                 
                 return {
                     productCost: safeCost,
@@ -1146,6 +1158,8 @@
                     hasAffiliate: hasAffiliate,
                     isRealBlingFee: hasRealBlingFee,
                     isRealBlingShipping: hasRealBlingShipping,
+                    hasManualNetReceived: hasManualNetReceived,
+                    netReceived: isNaN(netReceivedVal) ? 0 : netReceivedVal,
                     netProfit: isNaN(netProfit) ? 0 : netProfit,
                     shippingApplied: safeShipping
                 };
@@ -3241,11 +3255,9 @@
                                     <th className="pb-3">Canal</th>
                                     <th className="pb-3">Produto</th>
                                     <th className="pb-3 text-center">Qtd</th>
-                                    <th className="pb-3 text-right">Faturado (Bruto)</th>
-                                    <th className="pb-3 text-right">Taxas Canal</th>
-                                    <th className="pb-3 text-right">Frete Cobrado</th>
+                                    <th className="pb-3 text-right">Recebido da Plataforma</th>
                                     <th className="pb-3 text-right">Custo Prod.</th>
-                                    <th className="pb-3 text-right">Lucro Líquido</th>
+                                    <th className="pb-3 text-right">Lucro Real</th>
                                     <th className="pb-3 text-center">Status</th>
                                     <th className="pb-3 text-right">Ações</th>
                                 </tr>
@@ -3332,48 +3344,52 @@
                                             <td className="py-4 text-center font-bold">{sale.quantity}</td>
                                             <td className="py-4 text-right">
                                                 <div className="flex flex-col items-end">
-                                                    <span className="font-bold text-white">R$ {sale.grossValue.toFixed(2)}</span>
-                                                    <span className="text-[10px] font-bold text-cyan-400/90" title="Valor líquido creditado pela plataforma (Bruto - Taxas - Frete - Desconto)">
-                                                        Recebe: R$ {Math.max(0, (parseFloat(sale.grossValue) || 0) - fin.fees - fin.shippingApplied - (parseFloat(sale.discount) || 0)).toFixed(2)}
-                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            if (isClosed(sale.date)) return alert("Mês fechado - alterações bloqueadas.");
+                                                            const input = prompt(`Informe o valor LÍQUIDO exato recebido da plataforma nesta venda (deixe vazio para voltar ao cálculo automático):`, fin.netReceived.toFixed(2));
+                                                            if (input === null) return;
+                                                            const trimmed = input.trim().replace(',', '.');
+                                                            let updated;
+                                                            if (trimmed === '') {
+                                                                updated = { ...sale };
+                                                                delete updated.netReceived;
+                                                            } else {
+                                                                const val = parseFloat(trimmed);
+                                                                if (isNaN(val) || val < 0) return alert('Valor inválido.');
+                                                                updated = { ...sale, netReceived: parseFloat(val.toFixed(2)) };
+                                                            }
+                                                            mutateServer('sales', 'update', updated, sale.id);
+                                                            setSales(sales.map(s => s.id === sale.id ? updated : s));
+                                                        }}
+                                                        className="inline-flex items-center gap-1.5 font-black text-cyan-300 hover:text-white transition-colors"
+                                                        title={`Valor líquido recebido (já descontadas taxas e frete). Bruto: R$ ${(parseFloat(sale.grossValue) || 0).toFixed(2)} | Retido: R$ ${(fin.fees + fin.shippingApplied).toFixed(2)}. Clique para editar manualmente.`}
+                                                    >
+                                                        <span>R$ {fin.netReceived.toFixed(2)}</span>
+                                                        <svg className="w-3 h-3 opacity-60 hover:opacity-100" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
+                                                    </button>
+                                                    <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-gray-500">
+                                                        <span>Venda: R$ {(parseFloat(sale.grossValue) || 0).toFixed(2)}</span>
+                                                        {sale.channelId === 'tiktok' && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    if (isClosed(sale.date)) return alert("Mês fechado - alterações bloqueadas.");
+                                                                    const nextAff = !fin.hasAffiliate;
+                                                                    const updated = { ...sale, isAffiliate: nextAff, affiliateRate: nextAff ? 8 : 0 };
+                                                                    delete updated.netReceived;
+                                                                    mutateServer('sales', 'update', updated, sale.id);
+                                                                    setSales(sales.map(s => s.id === sale.id ? updated : s));
+                                                                }}
+                                                                className={`px-1.5 py-0.2 rounded font-bold transition-all ${fin.hasAffiliate ? 'bg-pink-500/15 text-pink-300 border border-pink-500/30' : 'bg-white/5 text-gray-500 hover:text-gray-300'}`}
+                                                                title="Registro de afiliado já incluído no valor líquido. Clique para alternar."
+                                                            >
+                                                                {fin.hasAffiliate ? '🤝 Afiliado' : 'Sem Afil.'}
+                                                            </button>
+                                                        )}
+                                                    </div>
                                                 </div>
-                                            </td>
-                                            <td className="py-4 text-right text-rose-400">
-                                                <div className="flex flex-col items-end">
-                                                    <span>R$ {fin.fees.toFixed(2)}</span>
-                                                    {sale.channelId === 'tiktok' && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                if (isClosed(sale.date)) return alert("Mês fechado - alterações bloqueadas.");
-                                                                const nextAff = !fin.hasAffiliate;
-                                                                const updated = { ...sale, isAffiliate: nextAff, affiliateRate: nextAff ? 8 : 0 };
-                                                                mutateServer('sales', 'update', updated, sale.id);
-                                                                setSales(sales.map(s => s.id === sale.id ? updated : s));
-                                                            }}
-                                                            className={`mt-0.5 text-[10px] px-1.5 py-0.5 rounded font-extrabold transition-all ${fin.hasAffiliate ? 'bg-pink-500/20 text-pink-300 border border-pink-500/40 hover:bg-pink-500/30' : 'bg-white/5 text-gray-500 hover:text-gray-300'}`}
-                                                            title={fin.hasAffiliate ? `Registro de Afiliado (${fin.affiliateRate}% = R$ ${fin.affiliateFee.toFixed(2)}) já incluso no total de R$ ${fin.fees.toFixed(2)} retido pelo TikTok (não descontado em dobro). Clique se não houve afiliado.` : 'Venda sem afiliado (7% + R$ 6). Clique para registrar 8% de afiliado.'}
-                                                        >
-                                                            {fin.hasAffiliate ? `🤝 Inclui ${fin.affiliateRate}% Afil. (R$ ${fin.affiliateFee.toFixed(2)})` : 'Sem Afiliado (+8%)'}
-                                                        </button>
-                                                    )}
-                                                </div>
-                                            </td>
-                                            <td className="py-4 text-right text-amber-400 font-semibold">
-                                                <button 
-                                                    type="button"
-                                                    onClick={() => {
-                                                        setEditingSale({
-                                                            ...sale,
-                                                            date: formatForInput(sale.date)
-                                                        });
-                                                    }}
-                                                    className="hover:text-white hover:underline inline-flex items-center gap-1 justify-end font-semibold text-amber-400"
-                                                    title="Clique para alterar o frete ou dados desta venda"
-                                                >
-                                                    <span>R$ {(fin.shippingApplied || 0).toFixed(2)}</span>
-                                                    <svg className="w-3 h-3 opacity-60 hover:opacity-100" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
-                                                </button>
                                             </td>
                                             <td className="py-4 text-right text-gray-400">
                                                 {prod ? (
@@ -7796,7 +7812,8 @@
                         const fin = computeSaleFinancials(s);
                         const f = fin.fees || 0;
                         const sh = fin.shippingApplied || 0;
-                        return { gross: g, fees: f, shipping: sh, discount: disc, net: Math.max(0, g - f - sh - disc) };
+                        const netVal = fin.netReceived !== undefined ? fin.netReceived : Math.max(0, g - f - sh - disc);
+                        return { gross: g, fees: f, shipping: sh, discount: disc, net: netVal };
                     }
                     const c = channels.find(ch => ch.id === s.channelId);
                     const qty = s.quantity || 1;
