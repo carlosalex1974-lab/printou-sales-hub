@@ -23,16 +23,17 @@ const client = new MongoClient(uri);
 let sysCol;
 let dbMutex = Promise.resolve(); // Global mutex for DB operations
 
-// Wrapper seguro para ler, modificar e salvar o banco de dados atomicamente
+// Wrapper seguro para ler, modificar e salvar o banco de dados atomicamente (mutex FIFO sem deadlock)
 async function withDbLock(callback) {
-    const release = await new Promise(resolve => {
-        const next = dbMutex.then(() => resolve);
-        dbMutex = next.catch(() => resolve);
-    });
+    let releaseLock;
+    const lockPromise = new Promise(resolve => { releaseLock = resolve; });
+    const prevMutex = dbMutex;
+    dbMutex = prevMutex.then(() => lockPromise).catch(() => lockPromise);
+    await prevMutex;
     try {
-        await callback();
+        return await callback();
     } finally {
-        release();
+        releaseLock();
     }
 }
 
