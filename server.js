@@ -627,7 +627,25 @@ app.post('/api/data', async (req, res) => {
         if (currentData.sales) {
             for (const s of currentData.sales) {
                 if (incomingSalesMap.has(s.id)) {
-                    mergedSales.push(incomingSalesMap.get(s.id));
+                    const inc = incomingSalesMap.get(s.id);
+                    // Preserva campos financeiros autoritativos sincronizados pelo Bling (impede que aba antiga sobrescreva totalProdutos/taxas reais!)
+                    const merged = { ...inc };
+                    if (s.tiktokTotalProdutosSynced) {
+                        merged.grossValue = s.grossValue;
+                        merged.customerPaidValue = s.customerPaidValue;
+                        merged.discount = s.discount;
+                        merged.blingFee = s.blingFee;
+                        merged.tiktokTotalProdutosSynced = true;
+                    }
+                    if (s.blingFeeSynced) {
+                        if (s.blingFee !== undefined) merged.blingFee = s.blingFee;
+                        if (s.blingShipping !== undefined) merged.blingShipping = s.blingShipping;
+                        if (s.blingDueDate) merged.blingDueDate = s.blingDueDate;
+                        merged.blingFeeSynced = true;
+                    }
+                    if (s.blingOrderId) merged.blingOrderId = s.blingOrderId;
+                    if (s.blingNumero) merged.blingNumero = s.blingNumero;
+                    mergedSales.push(merged);
                     incomingSalesMap.delete(s.id);
                 } else {
                     mergedSales.push(s); // Venda foi adicionada pelo servidor, manter!
@@ -3157,6 +3175,7 @@ async function syncBlingOrdersCore() {
                     quantity: itemQty,
                     grossValue: parseFloat(grossValToStore.toFixed(2)),
                     customerPaidValue: parseFloat(orderTotalVal.toFixed(2)),
+                    tiktokTotalProdutosSynced: isTiktokOrder,
                     discount: effectiveDiscount,
                     shipping: shippingVal,
                     // No TikTok Shop, deixamos blingFee=0 para o Hub aplicar a regra exata (6% + R$ 6 + 8% afiliado) sobre totalProdutos
@@ -3185,9 +3204,10 @@ async function syncBlingOrdersCore() {
                 if (channelId === 'tiktok') {
                     const tpList = parseFloat(order.totalProdutos) || 0;
                     const totList = parseFloat(order.total) || 0;
-                    if (tpList > 0 && Math.abs((parseFloat(existingSale.grossValue) || 0) - tpList) > 0.01) {
+                    if (tpList > 0 && (Math.abs((parseFloat(existingSale.grossValue) || 0) - tpList) > 0.01 || !existingSale.tiktokTotalProdutosSynced)) {
                         existingSale.grossValue = parseFloat(tpList.toFixed(2));
                         existingSale.customerPaidValue = parseFloat(totList.toFixed(2));
+                        existingSale.tiktokTotalProdutosSynced = true;
                         chg = true;
                     }
                     if (parseFloat(existingSale.discount) > 0) {
