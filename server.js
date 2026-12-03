@@ -368,39 +368,13 @@ async function syncStockToBling(product, newSt, blingTokenOverride = null, sourc
     }
 }
 
-// Helper universal para propagar imediatamente qualquer mudança de estoque para todas as frentes: Mercado Livre (Contas 1 e 2) + Bling ERP (Shopee & TikTok Shop)
+// Helper universal para propagar mudanças de estoque para o Bling ERP (Shopee 02 e TikTok Shop)
+// REGRA ABSOLUTA: O Mercado Livre é 100% SOMENTE LEITURA — NUNCA enviar PUT para api.mercadolibre.com!
 async function propagateStockToAllFronts(product, db, sourceReason = 'SYNC', excludeMlbId = null) {
     try {
         if (!product || product.type === '3d') return;
         const newSt = Math.max(0, parseInt(product.stock) || 0);
-        const mlbIds = Array.from(new Set(
-            [product.id, product.sku, ...(product.externalIds || [])]
-                .filter(x => String(x || '').toUpperCase().startsWith('MLB'))
-                .map(x => String(x).trim().toUpperCase())
-                .filter(x => x !== String(excludeMlbId || '').toUpperCase())
-        ));
-
-        // 1. Propagar para Mercado Livre (Contas 1 e 2)
-        if (mlbIds.length > 0) {
-            const mlTok1 = await getValidAccessToken('mercadolivre', db).catch(() => null);
-            const mlTok2 = await getValidAccessToken('mercadolivre2', db).catch(() => null);
-            const tokens = [mlTok1, mlTok2].filter(Boolean);
-            for (const mId of mlbIds) {
-                for (const tok of tokens) {
-                    const r = await fetch(`https://api.mercadolibre.com/items/${mId}`, {
-                        method: 'PUT',
-                        headers: { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ available_quantity: newSt })
-                    }).catch(() => null);
-                    if (r && r.ok) {
-                        console.log(`[PROPAGATE-STOCK] (${sourceReason}) Anúncio ${mId} atualizado para ${newSt} un no Mercado Livre.`);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Propagar imediatamente para o Bling ERP (alimenta Shopee 02 e TikTok Shop)
+        // Propaga exclusivamente para o Bling ERP (que alimenta Shopee 02 e TikTok Shop)
         await syncStockToBling(product, newSt, null, sourceReason);
     } catch (err) {
         console.error('[PROPAGATE-STOCK ERROR]:', err.message);
@@ -479,21 +453,12 @@ app.post('/api/mutate', async (req, res) => {
                 const targetId = id || (payload && payload.id);
                 const oldItem = db[collection].find(item => item.id === targetId);
                 db[collection] = db[collection].map(item => item.id === targetId ? { ...item, ...payload } : item);
-                // Se o estoque de um produto foi alterado manualmente no Hub, propaga para os anúncios ativos no Mercado Livre
+                // Se o estoque de um produto foi alterado manualmente no Hub, propaga apenas para o Bling ERP (ML é 100% somente leitura!)
                 if (collection === 'products' && payload && payload.stock !== undefined && (!oldItem || oldItem.stock !== payload.stock)) {
                     const newSt = Math.max(0, parseInt(payload.stock) || 0);
-                    const mlbIds = Array.from(new Set([targetId, payload.sku, oldItem?.sku, ...(payload.externalIds || []), ...(oldItem?.externalIds || [])].filter(x => String(x || '').toUpperCase().startsWith('MLB')).map(x => String(x).toUpperCase())));
-                    if (mlbIds.length > 0) {
-                        getValidAccessToken('mercadolivre', db).then(async (mlTok) => {
-                            if (!mlTok) return;
-                            for (const mId of mlbIds) {
-                                await fetch(`https://api.mercadolibre.com/items/${mId}`, {
-                                    method: 'PUT',
-                                    headers: { 'Authorization': `Bearer ${mlTok}`, 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ available_quantity: newSt })
-                                }).catch(() => {});
-                            }
-                        }).catch(() => {});
+                    const updatedItem = db[collection].find(item => item.id === targetId);
+                    if (updatedItem) {
+                        syncStockToBling(updatedItem, newSt, null, 'MANUAL-HUB-EDIT').catch(() => {});
                     }
                 }
             } else if (action === 'delete') {
@@ -2068,14 +2033,7 @@ app.get('/api/import-ml-catalog', async (req, res) => {
                 const skuAttr = (itemData.attributes || []).find(a => a.id === 'SELLER_SKU')?.value_name;
                 const rawSku = String(itemData.seller_custom_field || skuAttr || mlbId).trim().toUpperCase();
 
-                // Se ainda não tinha seller_custom_field no ML, preenche automaticamente com o próprio MLB ID
-                if (!itemData.seller_custom_field) {
-                    await fetch(`https://api.mercadolibre.com/items/${mlbId}`, {
-                        method: 'PUT',
-                        headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ seller_custom_field: rawSku })
-                    }).catch(() => {});
-                }
+                // Mercado Livre é 100% somente leitura — nunca enviar PUT para alterar anúncios no ML!
 
                 // Verifica se já existe um produto irmão com o mesmo SKU no Hub
                 const twinMaster = (db.products || []).find(p =>
@@ -3565,17 +3523,7 @@ app.post('/api/bling/sync-products', async (req, res) => {
                 if (stock > 0 && existing.stock !== stock) {
                     existing.stock = stock;
                     changed = true;
-                    // Propaga o novo estoque do Bling diretamente para todos os anúncios gêmeos no Mercado Livre!
-                    if (mlToken) {
-                        const mlbIds = Array.from(new Set([existing.id, existing.sku, blingSku, ...(existing.externalIds || [])].filter(x => String(x || '').toUpperCase().startsWith('MLB')).map(x => String(x).toUpperCase())));
-                        for (const mId of mlbIds) {
-                            await fetch(`https://api.mercadolibre.com/items/${mId}`, {
-                                method: 'PUT',
-                                headers: { 'Authorization': `Bearer ${mlToken}`, 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ available_quantity: stock })
-                            }).catch(() => {});
-                        }
-                    }
+                    // Mercado Livre é 100% somente leitura — nunca enviar PUT para o ML a partir do Bling!
                 }
                 if (price > 0 && (!existing.price || existing.price === 0)) {
                     existing.price = price;
