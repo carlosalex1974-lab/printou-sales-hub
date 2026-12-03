@@ -3330,7 +3330,14 @@
                                                 </div>
                                             </td>
                                             <td className="py-4 text-center font-bold">{sale.quantity}</td>
-                                            <td className="py-4 text-right font-bold text-white">R$ {sale.grossValue.toFixed(2)}</td>
+                                            <td className="py-4 text-right">
+                                                <div className="flex flex-col items-end">
+                                                    <span className="font-bold text-white">R$ {sale.grossValue.toFixed(2)}</span>
+                                                    <span className="text-[10px] font-bold text-cyan-400/90" title="Valor líquido creditado pela plataforma (Bruto - Taxas - Frete - Desconto)">
+                                                        Recebe: R$ {Math.max(0, (parseFloat(sale.grossValue) || 0) - fin.fees - fin.shippingApplied - (parseFloat(sale.discount) || 0)).toFixed(2)}
+                                                    </span>
+                                                </div>
+                                            </td>
                                             <td className="py-4 text-right text-rose-400">
                                                 <div className="flex flex-col items-end">
                                                     <span>R$ {fin.fees.toFixed(2)}</span>
@@ -3345,9 +3352,9 @@
                                                                 setSales(sales.map(s => s.id === sale.id ? updated : s));
                                                             }}
                                                             className={`mt-0.5 text-[10px] px-1.5 py-0.5 rounded font-extrabold transition-all ${fin.hasAffiliate ? 'bg-pink-500/20 text-pink-300 border border-pink-500/40 hover:bg-pink-500/30' : 'bg-white/5 text-gray-500 hover:text-gray-300'}`}
-                                                            title={fin.hasAffiliate ? `Comissão Afiliado TikTok (${fin.affiliateRate}% = R$ ${fin.affiliateFee.toFixed(2)}) incluída. Clique para remover.` : 'Venda sem afiliado (5%). Clique para aplicar 8% de comissão de afiliado.'}
+                                                            title={fin.hasAffiliate ? `Registro de Afiliado (${fin.affiliateRate}% = R$ ${fin.affiliateFee.toFixed(2)}) já incluso no total de R$ ${fin.fees.toFixed(2)} retido pelo TikTok (não descontado em dobro). Clique se não houve afiliado.` : 'Venda sem afiliado (7% + R$ 6). Clique para registrar 8% de afiliado.'}
                                                         >
-                                                            {fin.hasAffiliate ? `🤝 +${fin.affiliateRate}% Afil. (R$ ${fin.affiliateFee.toFixed(2)})` : '+ Afiliado 8%'}
+                                                            {fin.hasAffiliate ? `🤝 Inclui ${fin.affiliateRate}% Afil. (R$ ${fin.affiliateFee.toFixed(2)})` : 'Sem Afiliado (+8%)'}
                                                         </button>
                                                     )}
                                                 </div>
