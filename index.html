@@ -1081,11 +1081,10 @@
                 let hasAffiliate = isTiktok ? (sale.isAffiliate !== undefined ? Boolean(sale.isAffiliate) : isFilamentSale) : Boolean(sale.isAffiliate);
                 let affiliateRate = hasAffiliate ? (sale.affiliateRate !== undefined && sale.affiliateRate !== '' && !isNaN(parseFloat(sale.affiliateRate)) ? parseFloat(sale.affiliateRate) : 8) : 0;
 
-                if (hasRealBlingFee) {
-                    // Usa a taxa REAL exata importada pelo Bling ERP (ML, Shopee 02 ou TikTok Shop)!
+                if (hasRealBlingFee && !isTiktok) {
+                    // Usa a taxa REAL exata importada pelo Bling ERP (Mercado Livre e Shopee 02)!
                     platformFee = parseFloat(sale.blingFee);
-                    // No TikTok Shop, a taxa de 19% configurada no Bling já engloba comissão + afiliado + taxa fixa (evita duplicar afiliado)
-                    affiliateFee = isTiktok ? 0 : (hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0);
+                    affiliateFee = hasAffiliate ? (sale.grossValue * (affiliateRate / 100)) : 0;
                 } else {
                     if (chan) {
                         let fixedFee = chan.fixedFee || 0;

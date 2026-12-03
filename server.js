@@ -3120,11 +3120,16 @@ async function syncBlingOrdersCore() {
                 }
 
                 const orderTotalVal = parseFloat(order.total) || 0;
-                // Evita descontar o cupom DUAS VEZES quando order.total já vem líquido do desconto (totalProdutos - desconto = total)
+                const safeTotalProdutos = blingTotalProdutos > 0 ? blingTotalProdutos : orderTotalVal;
+                // No TikTok Shop, order.total é o valor pago pelo cliente após cupons subsidiados pela plataforma TikTok.
+                // O vendedor recebe sobre totalProdutos (valor real de venda dos itens), sem abater o cupom do TikTok!
+                const isTiktokOrder = channelId === 'tiktok';
+                const grossValToStore = isTiktokOrder ? safeTotalProdutos : orderTotalVal;
+                // Evita descontar o cupom DUAS VEZES quando order.total já vem líquido do desconto (ou quando é cupom subsidiado do TikTok)
                 const alreadyDiscountedInTotal = blingRawDiscount > 0 && blingTotalProdutos > 0 && Math.abs((blingTotalProdutos - blingRawDiscount) - orderTotalVal) < 0.05;
-                const effectiveDiscount = alreadyDiscountedInTotal ? 0 : blingRawDiscount;
+                const effectiveDiscount = (isTiktokOrder || alreadyDiscountedInTotal) ? 0 : blingRawDiscount;
 
-                const shippingVal = blingShipping > 0
+                const shippingVal = (!isTiktokOrder && blingShipping > 0)
                     ? parseFloat(blingShipping.toFixed(2))
                     : ((channelId === 'tiktok' || channelId === 'shopee') ? 0 : (parseFloat(order.transporte?.frete) || 0));
                 const isFilamentOrder = (matchedProd && matchedProd.type === 'resale') ||
@@ -3150,11 +3155,13 @@ async function syncBlingOrdersCore() {
                     channelId: channelId,
                     productId: matchedProd ? matchedProd.id : ((db.products && db.products.length > 0) ? db.products[0].id : 'bling_item'),
                     quantity: itemQty,
-                    grossValue: orderTotalVal,
+                    grossValue: parseFloat(grossValToStore.toFixed(2)),
+                    customerPaidValue: parseFloat(orderTotalVal.toFixed(2)),
                     discount: effectiveDiscount,
                     shipping: shippingVal,
-                    blingFee: blingFee > 0 ? parseFloat(blingFee.toFixed(2)) : 0,
-                    blingShipping: blingShipping > 0 ? parseFloat(blingShipping.toFixed(2)) : 0,
+                    // No TikTok Shop, deixamos blingFee=0 para o Hub aplicar a regra exata (6% + R$ 6 + 8% afiliado) sobre totalProdutos
+                    blingFee: (!isTiktokOrder && blingFee > 0) ? parseFloat(blingFee.toFixed(2)) : 0,
+                    blingShipping: (!isTiktokOrder && blingShipping > 0) ? parseFloat(blingShipping.toFixed(2)) : 0,
                     blingFeeSynced: true,
                     blingDueDate: blingDueDate,
                     isAffiliate: channelId === 'tiktok' ? isFilamentOrder : false,
@@ -3165,7 +3172,7 @@ async function syncBlingOrdersCore() {
                 db.sales.unshift(newSale);
                 newSalesCount++;
             } else {
-                // Atualiza status, canal e taxas reais se ainda não foram sincronizadas
+                // Atualiza status, canal e valores reais (especialmente TikTok totalProdutos)
                 let chg = false;
                 if (existingSale.status !== saleStatus) {
                     existingSale.status = saleStatus;
@@ -3175,9 +3182,27 @@ async function syncBlingOrdersCore() {
                     existingSale.channelId = channelId;
                     chg = true;
                 }
-                if (channelId === 'tiktok' && parseFloat(existingSale.shipping) > 0) {
-                    existingSale.shipping = 0;
-                    chg = true;
+                if (channelId === 'tiktok') {
+                    const tpList = parseFloat(order.totalProdutos) || 0;
+                    const totList = parseFloat(order.total) || 0;
+                    if (tpList > 0 && Math.abs((parseFloat(existingSale.grossValue) || 0) - tpList) > 0.01) {
+                        existingSale.grossValue = parseFloat(tpList.toFixed(2));
+                        existingSale.customerPaidValue = parseFloat(totList.toFixed(2));
+                        chg = true;
+                    }
+                    if (parseFloat(existingSale.discount) > 0) {
+                        existingSale.discount = 0;
+                        chg = true;
+                    }
+                    if (parseFloat(existingSale.shipping) > 0) {
+                        existingSale.shipping = 0;
+                        chg = true;
+                    }
+                    if (parseFloat(existingSale.blingFee) > 0) {
+                        existingSale.blingFee = 0;
+                        chg = true;
+                    }
+                    existingSale.blingFeeSynced = true;
                 }
                 if (!existingSale.blingFeeSynced && detailFetchCount < 45) {
                     try {
@@ -3194,7 +3219,6 @@ async function syncBlingOrdersCore() {
                             if (detailObj.parcelas?.[0]?.dataVencimento) {
                                 existingSale.blingDueDate = detailObj.parcelas[0].dataVencimento;
                             }
-                            // Corrige eventual desconto descontado em dobro
                             const tp = parseFloat(detailObj.totalProdutos) || 0;
                             const rd = parseFloat(detailObj.desconto?.valor) || 0;
                             const tot = parseFloat(detailObj.total) || existingSale.grossValue || 0;
