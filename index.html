@@ -7093,7 +7093,7 @@
                     else if (filterType === '3d') matchesType = is3D;
                     else if (filterType === 'resale') matchesType = prod.type === 'resale';
 
-                    const matchesLow = !filterLowStock || (prod.stock || 0) <= (prod.alertThreshold || 3);
+                    const matchesLow = !filterLowStock || (!is3D && (prod.stock || 0) <= (prod.alertThreshold || 3));
                     return matchesSearch && matchesType && matchesLow;
                 });
             }, [products, search, filterType, filterLowStock]);
@@ -7408,13 +7408,13 @@
                                     ) : (
                                         filteredProducts.map(prod => {
                                             const minLimit = prod.alertThreshold || 3;
-                                            const isLow = (prod.stock || 0) <= minLimit;
                                             const unitCost = calculateCost ? calculateCost(prod) : (prod.acquisitionCost || 0);
                                             const name = (prod.name || '').toLowerCase();
-                                            const isFilament = name.includes('filamento') || name.includes('refil');
+                                            const isFilament = (name.includes('filamento') || name.includes('refil')) && prod.type !== '3d';
                                             const isPart = prod.type === 'resale' && !isFilament;
-                                            const is3D = prod.type === '3d';
-                                            const capital = (prod.stock || 0) * unitCost;
+                                            const is3D = prod.type === '3d' || prod.type === 'print';
+                                            const isLow = !is3D && (prod.stock || 0) <= minLimit;
+                                            const capital = is3D ? 0 : (prod.stock || 0) * unitCost;
                                             return (
                                                 <tr key={prod.id} className="hover:bg-white/5 transition-all">
                                                     <td className="py-4 px-6 font-mono text-xs text-gray-400">
@@ -7459,34 +7459,50 @@
                                                         R$ {unitCost.toFixed(2)}
                                                     </td>
                                                     <td className="py-4 px-6 text-center whitespace-nowrap">
-                                                        <span className={`text-sm font-black px-3 py-1 rounded-xl border ${
-                                                            isLow 
-                                                                ? 'bg-rose-500/10 text-rose-400 border-rose-500/20 animate-pulse' 
-                                                                : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                                                        }`}>
-                                                            {prod.stock || 0} {isFilament ? 'rolos' : 'un'}
-                                                        </span>
-                                                        {isLow && (
-                                                            <div className="text-[8px] text-rose-400 font-bold uppercase tracking-widest mt-1">Abaixo de {minLimit}</div>
+                                                        {is3D ? (
+                                                            <span className="text-xs font-black px-3 py-1 rounded-xl border bg-amber-500/10 text-amber-300 border-amber-500/25">
+                                                                {prod.alwaysInStock3d ? '∞ Sempre Ativo (99)' : '∞ Sob Encomenda'}
+                                                            </span>
+                                                        ) : (
+                                                            <>
+                                                                <span className={`text-sm font-black px-3 py-1 rounded-xl border ${
+                                                                    isLow 
+                                                                        ? 'bg-rose-500/10 text-rose-400 border-rose-500/20 animate-pulse' 
+                                                                        : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                                                }`}>
+                                                                    {prod.stock || 0} {isFilament ? 'rolos' : 'un'}
+                                                                </span>
+                                                                {isLow && (
+                                                                    <div className="text-[8px] text-rose-400 font-bold uppercase tracking-widest mt-1">Abaixo de {minLimit}</div>
+                                                                )}
+                                                            </>
                                                         )}
                                                     </td>
                                                     <td className="py-4 px-6 text-center font-extrabold text-emerald-400 whitespace-nowrap">
-                                                        R$ {capital.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                        {is3D ? (
+                                                            <span className="text-[11px] font-bold text-gray-500">Não contabiliza</span>
+                                                        ) : (
+                                                            `R$ ${capital.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                                        )}
                                                     </td>
                                                     <td className="py-4 px-6 text-center">
-                                                        <input 
-                                                            key={`${prod.id}-${prod.stock || 0}`}
-                                                            type="number"
-                                                            defaultValue={prod.stock || 0}
-                                                            onBlur={(e) => handleAdjustStock(prod.id, e.target.value)}
-                                                            onKeyDown={(e) => {
-                                                                if (e.key === 'Enter') {
-                                                                    handleAdjustStock(prod.id, e.target.value);
-                                                                    e.target.blur();
-                                                                }
-                                                            }}
-                                                            className="w-16 bg-[#16161A] border border-white/10 text-white rounded-lg p-1.5 text-center text-xs font-extrabold focus:outline-none focus:border-brand-orange"
-                                                        />
+                                                        {is3D ? (
+                                                            <span className="text-[10px] font-bold text-gray-500 uppercase">Só venda</span>
+                                                        ) : (
+                                                            <input 
+                                                                key={`${prod.id}-${prod.stock || 0}`}
+                                                                type="number"
+                                                                defaultValue={prod.stock || 0}
+                                                                onBlur={(e) => handleAdjustStock(prod.id, e.target.value)}
+                                                                onKeyDown={(e) => {
+                                                                    if (e.key === 'Enter') {
+                                                                        handleAdjustStock(prod.id, e.target.value);
+                                                                        e.target.blur();
+                                                                    }
+                                                                }}
+                                                                className="w-16 bg-[#16161A] border border-white/10 text-white rounded-lg p-1.5 text-center text-xs font-extrabold focus:outline-none focus:border-brand-orange"
+                                                            />
+                                                        )}
                                                     </td>
                                                     <td className="py-4 px-6 text-right space-x-2 whitespace-nowrap">
                                                         {String(prod.id || '').startsWith('MLB') && (

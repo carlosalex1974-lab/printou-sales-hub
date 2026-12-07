@@ -23,6 +23,13 @@ globalThis.fetch = async (input, init) => {
     return _originalGlobalFetch(input, init);
 };
 
+// 🛡️ CLASSIFICAÇÃO SEGURA: Filamento Real vs. Produto Impresso 3D (Sob Encomenda — Não Contabiliza Estoque)
+const THREED_ALWAYS_IN_STOCK_QTY = 99;
+const isRealFilamentName = (name) =>
+    /\b(filamento|refil|refill|fios\s+pla|elegoo|fusionx|soleyin|bambu\s*lab|bamboo\s*lab|polymaker|sunlu|kexcelled|creality\s+cr-?petg|cr-?petg|esun|voolt)\b/i.test(name || '')
+    && !/\b(suporte|organizador|bandeja|t[aá]bua|tigela|travessa|calcadeira|cal[cç]ador|placa\s+base|mesa\s+impressora|expositor|frase\s+motivacional|palavra\s+de\s+mesa|porta\s+|hotend|bico|ferramenta|chaveiro|capa|tampa|adaptador|caixa|lumin[aá]ria|vaso|decora|natal|noel|alfabeto|action|boneco|miniatura|pei\b)/i.test(name || '');
+const is3dPrintedProduct = (p) => Boolean(p && (p.type === '3d' || p.type === 'print'));
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 const DB_DIR = path.join(__dirname, 'data');
@@ -385,7 +392,7 @@ async function syncStockToBling(product, newSt, blingTokenOverride = null, sourc
 // REGRA ABSOLUTA: O Mercado Livre é 100% SOMENTE LEITURA — NUNCA enviar PUT para api.mercadolibre.com!
 async function propagateStockToAllFronts(product, db, sourceReason = 'SYNC', excludeMlbId = null) {
     try {
-        if (!product || product.type === '3d') return;
+        if (!product || is3dPrintedProduct(product)) return;
         const newSt = Math.max(0, parseInt(product.stock) || 0);
         // Propaga exclusivamente para o Bling ERP (que alimenta Shopee 02 e TikTok Shop)
         await syncStockToBling(product, newSt, null, sourceReason);
@@ -448,17 +455,12 @@ app.post('/api/mutate', async (req, res) => {
                     
                     const product = db.products?.find(p => p.id === productId || (p.externalIds && p.externalIds.includes(productId)));
                     if (product) {
-                        if (product.stock !== undefined) {
+                        // Produtos 3D sob encomenda NÃO contabilizam estoque no Hub nem descontam bobinas — apenas registram a venda!
+                        if (is3dPrintedProduct(product)) {
+                            product.stock = 0;
+                        } else if (product.stock !== undefined) {
                             product.stock = Math.max(0, product.stock - quantity);
                             propagateStockToAllFronts(product, db, 'VENDA-MANUAL-HUB').catch(() => {});
-                        }
-                        
-                        if (product.type === '3d' && product.weight && product.filamentId) {
-                            const totalWeight = product.weight * quantity;
-                            const filament = db.filaments?.find(f => f.id === product.filamentId);
-                            if (filament) {
-                                filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - totalWeight).toFixed(1)));
-                            }
                         }
                     }
                 }
@@ -468,9 +470,11 @@ app.post('/api/mutate', async (req, res) => {
                 db[collection] = db[collection].map(item => item.id === targetId ? { ...item, ...payload } : item);
                 // Se o estoque de um produto foi alterado manualmente no Hub, propaga apenas para o Bling ERP (ML é 100% somente leitura!)
                 if (collection === 'products' && payload && payload.stock !== undefined && (!oldItem || oldItem.stock !== payload.stock)) {
-                    const newSt = Math.max(0, parseInt(payload.stock) || 0);
                     const updatedItem = db[collection].find(item => item.id === targetId);
-                    if (updatedItem) {
+                    if (updatedItem && is3dPrintedProduct(updatedItem)) {
+                        updatedItem.stock = 0; // 3D nunca contabiliza estoque no Hub
+                    } else if (updatedItem) {
+                        const newSt = Math.max(0, parseInt(payload.stock) || 0);
                         syncStockToBling(updatedItem, newSt, null, 'MANUAL-HUB-EDIT').catch(() => {});
                     }
                 }
@@ -490,7 +494,7 @@ app.post('/api/mutate', async (req, res) => {
                         const newStatus = s.status === 'Cancelado' ? 'Pago' : 'Cancelado';
                         const product = db.products?.find(p => p.id === s.productId || (p.externalIds && p.externalIds.includes(s.productId)));
                         
-                        if (product) {
+                        if (product && !is3dPrintedProduct(product)) {
                             const qty = s.quantity || 1;
                             if (newStatus === 'Cancelado') {
                                 // Devolver ao estoque
@@ -498,19 +502,11 @@ app.post('/api/mutate', async (req, res) => {
                                     product.stock += qty;
                                     propagateStockToAllFronts(product, db, 'CANCELAMENTO-HUB').catch(() => {});
                                 }
-                                if (product.type === '3d' && product.weight && product.filamentId) {
-                                    const filament = db.filaments?.find(f => f.id === product.filamentId);
-                                    if (filament) filament.currentWeight = parseFloat((filament.currentWeight + (product.weight * qty)).toFixed(1));
-                                }
                             } else {
                                 // Retirar do estoque novamente
                                 if (product.stock !== undefined) {
                                     product.stock = Math.max(0, product.stock - qty);
                                     propagateStockToAllFronts(product, db, 'REATIVACAO-VENDA-HUB').catch(() => {});
-                                }
-                                if (product.type === '3d' && product.weight && product.filamentId) {
-                                    const filament = db.filaments?.find(f => f.id === product.filamentId);
-                                    if (filament) filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - (product.weight * qty)).toFixed(1)));
                                 }
                             }
                         }
@@ -1095,39 +1091,35 @@ app.post('/api/webhooks/:provider', async (req, res) => {
         if (product) {
             logEntry.message += ` Processando produto: "${product.name}".`;
             
-            // Baixa de estoque físico para todos os produtos
-            if (product.stock !== undefined) {
-                const oldStock = product.stock;
-                product.stock = Math.max(0, product.stock - quantity);
-                if (oldStock !== product.stock) {
-                    deductionLogs.push(`📦 Estoque atualizado: -${quantity} un de "${product.name}" (Restam ${product.stock} un).`);
-                    propagateStockToAllFronts(product, db, `WEBHOOK-ORDER-${provider.toUpperCase()}`).catch(() => {});
+            // Produtos 3D sob encomenda NÃO contabilizam estoque no Hub — somente a venda!
+            if (is3dPrintedProduct(product)) {
+                product.stock = 0;
+                deductionLogs.push(`🖨️ Produto 3D sob encomenda: venda contabilizada sem baixa de estoque físico.`);
+                if (product.alwaysInStock3d && product.blingId && !isRealFilamentName(product.name)) {
+                    syncStockToBling(product, THREED_ALWAYS_IN_STOCK_QTY, null, `WEBHOOK-3D-REFILL-${provider.toUpperCase()}`).catch(() => {});
                 }
-            }
-
-            if (product.type === '3d' && product.weight && product.filamentId) {
-                const totalWeight = product.weight * quantity;
-                const filament = db.filaments.find(f => f.id === product.filamentId);
-                
-                if (filament) {
-                    filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - totalWeight).toFixed(1)));
-                    deductionLogs.push(`📉 Baixa automática de estoque: Descontados ${totalWeight}g do filamento "${filament.name}". Restante: ${filament.currentWeight}g.`);
-                    
-                    // Alerta de estoque crítico
-                    if (filament.currentWeight <= filament.alertThreshold) {
-                        deductionLogs.push(`⚠️ ALERTA: O filamento "${filament.name}" atingiu o nível crítico (${filament.currentWeight}g)!`);
+            } else {
+                // Baixa de estoque físico para produtos de revenda/filamentos
+                if (product.stock !== undefined) {
+                    const oldStock = product.stock;
+                    product.stock = Math.max(0, product.stock - quantity);
+                    if (oldStock !== product.stock) {
+                        deductionLogs.push(`📦 Estoque atualizado: -${quantity} un de "${product.name}" (Restam ${product.stock} un).`);
+                        propagateStockToAllFronts(product, db, `WEBHOOK-ORDER-${provider.toUpperCase()}`).catch(() => {});
                     }
                 }
-            } else if (product.type === 'resale') {
-                deductionLogs.push(`📦 Produto de revenda. Processamento automático de baixa de unidades realizado.`);
+                if (product.type === 'resale') {
+                    deductionLogs.push(`📦 Produto de revenda. Processamento automático de baixa de unidades realizado.`);
+                }
             }
         } else {
             // Importar provisoriamente se não existir no catálogo
-            const guessedType = productName.toLowerCase().includes('filamento') || productName.toLowerCase().includes('bico') ? 'resale' : '3d';
+            const guessedType = isRealFilamentName(productName) || /placa\s+base|hotend|\bbico\b|pei\b/i.test(productName) ? 'resale' : '3d';
             product = {
                 id: productId,
                 name: productName,
                 type: guessedType,
+                stock: 0,
                 weight: guessedType === '3d' ? 100 : 0,
                 printTime: guessedType === '3d' ? 5.0 : 0,
                 filamentCost: 95.00,
@@ -1136,8 +1128,7 @@ app.post('/api/webhooks/:provider', async (req, res) => {
                 packagingCost: 2.50,
                 failRate: 10,
                 acquisitionCost: guessedType === 'resale' ? grossValue * 0.5 : 0,
-                isPendingConfig: true,
-                filamentId: guessedType === '3d' ? (db.filaments[0]?.id || 'fil1') : undefined
+                isPendingConfig: true
             };
             db.products.push(product);
             deductionLogs.push(`🆕 Produto desconhecido "${product.name}" importado automaticamente.`);
@@ -2029,7 +2020,7 @@ app.get('/api/import-ml-catalog', async (req, res) => {
 
         let importedCount = 0;
         let linkedTwinCount = 0;
-        const isFilRoll = (name) => /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(name || '');
+        const isFilRoll = isRealFilamentName;
 
         for (let i = 0; i < newMlbIds.length; i += 20) {
             const batch = newMlbIds.slice(i, i + 20);
@@ -3088,6 +3079,16 @@ async function syncBlingOrdersCore() {
                         const deductQty = entry.qty;
                         if (!targetProd) continue;
 
+                        // Produtos 3D sob encomenda NÃO contabilizam estoque no Hub (somente a venda!)
+                        // E se estiver marcado como alwaysInStock3d, repõe automaticamente para 99 un no Bling (Shopee/TikTok)!
+                        if (is3dPrintedProduct(targetProd)) {
+                            targetProd.stock = 0;
+                            if (targetProd.alwaysInStock3d && targetProd.blingId && !isRealFilamentName(targetProd.name)) {
+                                syncStockToBling(targetProd, THREED_ALWAYS_IN_STOCK_QTY, accessToken, `BLING-ORDER-3D-REFILL-${channelId.toUpperCase()}`).catch(() => {});
+                            }
+                            continue;
+                        }
+
                         if (targetProd.stock !== undefined && targetProd.stock > 0) {
                             const oldStock = targetProd.stock;
                             targetProd.stock = Math.max(0, targetProd.stock - deductQty);
@@ -3099,13 +3100,6 @@ async function syncBlingOrdersCore() {
                                     type: 'info',
                                     message: `📦 [${channelId.toUpperCase()}] Estoque atualizado: -${deductQty} un de "${targetProd.name}" (Restam ${targetProd.stock} un).`
                                 });
-                            }
-                        }
-                        if ((targetProd.type === '3d' || targetProd.type === 'print') && targetProd.weight && targetProd.filamentId) {
-                            const totalWeight = targetProd.weight * deductQty;
-                            const filament = db.filaments?.find(f => f.id === targetProd.filamentId);
-                            if (filament) {
-                                filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - totalWeight).toFixed(1)));
                             }
                         }
                     }
@@ -3236,9 +3230,8 @@ async function syncBlingOrdersCore() {
                 const mlToken = await getValidAccessToken('mercadolivre', db);
                 if (mlToken) {
                     const allMlbIds = new Set();
-                    const isFilRoll = (name) => /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(name || '');
                     for (const p of (db.products || [])) {
-                        if (!isFilRoll(p.name)) continue;
+                        if (is3dPrintedProduct(p) || !isRealFilamentName(p.name)) continue;
                         [p.id, p.sku, ...(p.externalIds || [])].forEach(id => {
                             if (String(id || '').startsWith('MLB')) allMlbIds.add(String(id).trim());
                         });
@@ -3270,7 +3263,11 @@ async function syncBlingOrdersCore() {
                         }
                     }
                     for (const hp of (db.products || [])) {
-                        if (!isFilRoll(hp.name)) {
+                        if (is3dPrintedProduct(hp)) {
+                            if (hp.stock !== 0) { hp.stock = 0; stockSyncedCount++; }
+                            continue;
+                        }
+                        if (!isRealFilamentName(hp.name)) {
                             if (hp.stock === undefined || hp.stock === null) { hp.stock = 0; stockSyncedCount++; }
                             continue;
                         }
@@ -3533,7 +3530,13 @@ app.post('/api/bling/sync-products', async (req, res) => {
                     existing.acquisitionCost = cost;
                     changed = true;
                 }
-                if (stock > 0 && existing.stock !== stock) {
+                // Produtos 3D sob encomenda NUNCA puxam estoque virtual do Bling para o Hub (sempre 0 no Hub!)
+                if (is3dPrintedProduct(existing)) {
+                    if (existing.stock !== 0) {
+                        existing.stock = 0;
+                        changed = true;
+                    }
+                } else if (stock > 0 && existing.stock !== stock) {
                     existing.stock = stock;
                     changed = true;
                     // Mercado Livre é 100% somente leitura — nunca enviar PUT para o ML a partir do Bling!
@@ -3544,15 +3547,16 @@ app.post('/api/bling/sync-products', async (req, res) => {
                 }
                 if (changed) updatedCount++;
             } else {
+                const isFilOrPart = isRealFilamentName(blingName) || /placa\s+base|hotend|\bbico\b|pei\b/i.test(blingName);
                 const newProd = {
                     id: blingSku || ('BLING-' + blingId),
                     name: blingName,
-                    type: 'resale',
-                    stock: stock,
+                    type: isFilOrPart ? 'resale' : '3d',
+                    stock: isFilOrPart ? stock : 0,
                     acquisitionCost: cost,
                     price: price,
-                    alertThreshold: 3,
-                    supplierId: 'Bling ERP',
+                    alertThreshold: isFilOrPart ? 3 : 0,
+                    supplierId: isFilOrPart ? 'Bling ERP' : 'Produção Própria 3D',
                     image: bp.imagemURL || ''
                 };
                 db.products.push(newProd);
@@ -3810,9 +3814,12 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             return { link: rawUrl.replace(/\.webp$/i, '.jpg') };
         }).filter(p => p.link);
 
-        const isFil = /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(title);
+        const isFil = isRealFilamentName(title) && !is3dPrintedProduct(prod);
+        const is3dItem = is3dPrintedProduct(prod) || (!isFil && !/placa\s+base|hotend|\bbico\b|pei\b/i.test(title));
+        const blingTargetStock = is3dItem ? THREED_ALWAYS_IN_STOCK_QTY : stock;
         const tl = String(title || '').toLowerCase();
-        const detectedBrand = tl.includes('elegoo') ? 'Elegoo'
+        const detectedBrand = is3dItem ? 'PrintouStudio3D'
+            : tl.includes('elegoo') ? 'Elegoo'
             : (tl.includes('fusionx') || tl.includes('fusion x')) ? 'FusionX'
             : (tl.includes('bambu lab') || tl.includes('bamboo lab')) ? 'Bambu Lab'
             : (tl.includes('creality') || tl.includes('soleyin')) ? 'Creality'
@@ -3836,21 +3843,25 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             formato: 'S',
             unidade: 'UN',
             marca: detectedBrand,
-            pesoLiquido: isFil ? 1.0 : 0.2,
+            pesoLiquido: isFil ? 1.0 : 0.15,
             pesoBruto: isFil ? 1.15 : 0.25,
             volumes: 1,
             itensPorCaixa: 1,
             descricaoCurta: plainDesc.slice(0, 1500),
             descricaoComplementar: plainDesc,
-            categoria: { id: 14323573 },
             dimensoes: {
-                largura: isFil ? 21 : 16,
+                largura: isFil ? 21 : 18,
                 altura: isFil ? 8 : 10,
-                profundidade: isFil ? 21 : 16,
+                profundidade: isFil ? 21 : 18,
                 unidadeMedida: 1
             },
-            midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined,
-            camposCustomizados: [
+            midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined
+        };
+
+        // Somente filamentos recebem a categoria 14323573 + campos ANATEL; produtos 3D preservam ficha limpa!
+        if (isFil) {
+            blingPayload.categoria = { id: 14323573 };
+            blingPayload.camposCustomizados = [
                 { idCampoCustomizado: 14765729, valor: '370456047' },
                 { idCampoCustomizado: 14765763, valor: '370456133' },
                 { idCampoCustomizado: 14766227, valor: '370457151' },
@@ -3860,8 +3871,8 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
                 { idCampoCustomizado: 14766228, valor: '000000000000' },
                 { idCampoCustomizado: 14766235, valor: 'PLA175' },
                 { idCampoCustomizado: 14766237, valor: 'intelbras' }
-            ]
-        };
+            ];
+        }
 
         let blingSaveRes;
         let finalBlingId = existingBlingId;
@@ -3889,13 +3900,18 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
         }
 
         if (finalBlingId) {
-            await syncStockToBling({ blingId: finalBlingId, sku: skuCode, id: skuCode }, stock, blingToken, 'PREPARE-SHOPEE-ITEM');
+            await syncStockToBling({ blingId: finalBlingId, sku: skuCode, id: skuCode }, blingTargetStock, blingToken, is3dItem ? 'PREPARE-3D-ALWAYS-IN-STOCK' : 'PREPARE-SHOPEE-ITEM');
         }
 
         if (prod) {
             prod.sku = skuCode;
             if (finalBlingId) prod.blingId = finalBlingId;
             prod.shopeePrepared = true;
+            if (is3dItem) {
+                prod.type = '3d';
+                prod.stock = 0; // Nunca contabiliza estoque no Hub
+                prod.alwaysInStock3d = true;
+            }
             await saveDb(db);
         }
 
@@ -3904,8 +3920,10 @@ app.post('/api/bling/prepare-shopee-item', async (req, res) => {
             sku: skuCode,
             blingId: finalBlingId,
             photosCount: pictures.length,
-            stock,
-            message: `Anúncio "${title}" preparado e atualizado no Bling para a Shopee!\n\n• SKU Centralizado: ${skuCode}\n• Fotos sincronizadas: ${pictures.length} imagens em alta resolução\n• Descrição completa + Medidas (21x21x8cm / 1.15kg) preenchidas\n• Estoque Centralizado: ${stock} un\n\nAgora basta marcar este item no Bling e clicar em "Exportar para Shopee"!`
+            stock: blingTargetStock,
+            message: is3dItem
+                ? `Produto 3D "${title}" preparado no Bling (sem ANATEL)!\n\n• SKU: ${skuCode}\n• Fotos: ${pictures.length} imagens HD\n• Estoque Vitrine Bling: ${blingTargetStock} un (reposição automática — 0 contabilizado no Hub!)\n\nPronto para exportar para Shopee 02 e TikTok Shop!`
+                : `Anúncio "${title}" preparado e atualizado no Bling para a Shopee!\n\n• SKU Centralizado: ${skuCode}\n• Fotos sincronizadas: ${pictures.length} imagens em alta resolução\n• Descrição completa + Medidas (21x21x8cm / 1.15kg) preenchidas\n• Estoque Centralizado: ${stock} un\n\nAgora basta marcar este item no Bling e clicar em "Exportar para Shopee"!`
         });
     } catch (e) {
         console.error('[PREPARE SHOPEE ITEM ERROR]:', e);
@@ -4068,7 +4086,7 @@ async function pollMercadoLivreOrders() {
                     (p.name && p.name.toLowerCase() === productName.toLowerCase())
                 );
                 if (!product) {
-                    const guessedType = productName.toLowerCase().includes('filamento') || productName.toLowerCase().includes('bico') ? 'resale' : '3d';
+                    const guessedType = isRealFilamentName(productName) || /placa\s+base|hotend|\bbico\b|pei\b/i.test(productName) ? 'resale' : '3d';
                     product = {
                         id: productId,
                         name: productName,
@@ -4082,14 +4100,15 @@ async function pollMercadoLivreOrders() {
                         packagingCost: 2.50,
                         failRate: 10,
                         acquisitionCost: guessedType === 'resale' ? grossValue * 0.5 : 0,
-                        isPendingConfig: true,
-                        filamentId: guessedType === '3d' ? (freshDb.filaments[0]?.id || 'fil1') : undefined
+                        isPendingConfig: true
                     };
                     freshDb.products.push(product);
                 }
 
-                // Baixa de estoque físico para todos os produtos e propagação imediata para anúncios gêmeos
-                if (product.stock !== undefined) {
+                // Produtos 3D sob encomenda NÃO contabilizam estoque nem descontam bobinas — somente registram a venda!
+                if (is3dPrintedProduct(product)) {
+                    product.stock = 0;
+                } else if (product.stock !== undefined) {
                     const oldStock = product.stock;
                     product.stock = Math.max(0, product.stock - quantity);
                     if (oldStock !== product.stock) {
@@ -4101,15 +4120,6 @@ async function pollMercadoLivreOrders() {
                             message: `📦 Estoque atualizado: -${quantity} un de "${product.name}" (Restam ${product.stock} un).`
                         });
                         await propagateStockToAllFronts(product, freshDb, 'AUTOSYNC-ML-ORDER', productId);
-                    }
-                }
-
-                // Baixa de estoque para produtos 3D
-                if (product.type === '3d' && product.weight && product.filamentId) {
-                    const totalWeight = product.weight * quantity;
-                    const filament = freshDb.filaments.find(f => f.id === product.filamentId);
-                    if (filament) {
-                        filament.currentWeight = Math.max(0, parseFloat((filament.currentWeight - totalWeight).toFixed(1)));
                     }
                 }
 
@@ -4192,17 +4202,13 @@ async function pollCancelledOrders() {
             if (sale) {
                 sale.status = 'Cancelado';
                 
-                // Devolver ao estoque
+                // Devolver ao estoque (somente produtos de revenda/filamentos; 3D não contabiliza estoque)
                 const product = freshDb.products?.find(p => p.id === sale.productId || (p.externalIds && p.externalIds.includes(sale.productId)));
-                if (product) {
+                if (product && !is3dPrintedProduct(product)) {
                     const qty = sale.quantity || 1;
                     if (product.stock !== undefined) {
                         product.stock += qty;
                         await propagateStockToAllFronts(product, freshDb, 'AUTOSYNC-ML-CANCEL');
-                    }
-                    if (product.type === '3d' && product.weight && product.filamentId) {
-                        const filament = freshDb.filaments?.find(f => f.id === product.filamentId);
-                        if (filament) filament.currentWeight = parseFloat((filament.currentWeight + (product.weight * qty)).toFixed(1));
                     }
                 }
 
@@ -4264,11 +4270,11 @@ async function runSystemGuardianAudit() {
             details.push('⚠️ Token do Bling ERP não pôde ser validado.');
         }
 
-        // 2. Auditar e Alinhar Estoque tendo o MERCADO LIVRE como Fonte da Verdade (e equalizar gêmeos no ML)
-        const isFilRoll = (name) => /filamento|refil|refill|fios pla|elegoo|fusionx|soleyin|bambu lab|bamboo lab|polymaker|sunlu|kexcelled|creality cr-petg|cr-petg|cr petg/i.test(name || '');
+        // 2. Auditar e Alinhar Estoque tendo o MERCADO LIVRE como Fonte da Verdade (somente Filamentos Reais)
+        // + Manter Estoque Vitrine (99 un) no Bling para Produtos 3D marcados com alwaysInStock3d (sem contabilizar estoque no Hub!)
         const allMlbIds = new Set();
         for (const p of (db.products || [])) {
-            if (!isFilRoll(p.name)) continue;
+            if (is3dPrintedProduct(p) || !isRealFilamentName(p.name)) continue;
             [p.id, p.sku, ...(p.externalIds || [])].forEach(id => {
                 if (String(id || '').startsWith('MLB')) allMlbIds.add(String(id).trim());
             });
@@ -4303,15 +4309,20 @@ async function runSystemGuardianAudit() {
                 }
             }
 
-            // Consultar saldos reais no Bling ERP (em lotes de 50) para detectar divergências ML ↔ Bling mesmo quando o Hub já está certo
+            // Consultar saldos reais no Bling ERP (em lotes de 50) para Filamentos Reais + Produtos 3D alwaysInStock3d
             const blingStockMap = new Map();
             if (blingToken) {
-                const filBlingIds = (db.products || [])
-                    .filter(p => isFilRoll(p.name) && p.blingId)
-                    .map(p => Number(p.blingId))
-                    .filter(id => Number.isFinite(id) && id > 0);
-                for (let i = 0; i < filBlingIds.length; i += 50) {
-                    const chunk = filBlingIds.slice(i, i + 50);
+                const blingIdsToQuery = Array.from(new Set(
+                    (db.products || [])
+                        .filter(p => p.blingId && (
+                            (!is3dPrintedProduct(p) && isRealFilamentName(p.name)) ||
+                            (is3dPrintedProduct(p) && p.alwaysInStock3d === true && !isRealFilamentName(p.name))
+                        ))
+                        .map(p => Number(p.blingId))
+                        .filter(id => Number.isFinite(id) && id > 0)
+                ));
+                for (let i = 0; i < blingIdsToQuery.length; i += 50) {
+                    const chunk = blingIdsToQuery.slice(i, i + 50);
                     const qs = chunk.map(id => `idsProdutos[]=${id}`).join('&');
                     try {
                         const sr = await fetch(`https://api.bling.com.br/Api/v3/estoques/saldos/${BLING_DEFAULT_DEPOSIT_ID}?${qs}`, {
@@ -4331,7 +4342,25 @@ async function runSystemGuardianAudit() {
 
             // MERCADO LIVRE É 100% SOMENTE LEITURA (Fonte da Verdade) — nunca alterar anúncios no ML!
             for (const hp of (db.products || [])) {
-                if (!isFilRoll(hp.name)) {
+                // Regra 3D: NUNCA contabiliza estoque no Hub (sempre 0).
+                // Se alwaysInStock3d === true, mantém 99 un de vitrine no Bling (Shopee 02 / TikTok Shop) sem tocar em filamentos!
+                if (is3dPrintedProduct(hp)) {
+                    if (hp.stock !== 0) {
+                        hp.stock = 0;
+                        fixedStockCount++;
+                    }
+                    if (blingToken && hp.alwaysInStock3d === true && hp.blingId && !isRealFilamentName(hp.name)) {
+                        const bidNum = Number(hp.blingId);
+                        const curBling3d = blingStockMap.has(bidNum) ? blingStockMap.get(bidNum) : null;
+                        if (curBling3d !== null && curBling3d < THREED_ALWAYS_IN_STOCK_QTY) {
+                            details.push(`🖨️ Vitrine 3D reposta no Bling [${hp.id}] "${(hp.name || '').slice(0, 38)}": ${curBling3d}→${THREED_ALWAYS_IN_STOCK_QTY} un (Hub=0)`);
+                            await syncStockToBling(hp, THREED_ALWAYS_IN_STOCK_QTY, blingToken, 'GUARDIAN-3D-ALWAYS-IN-STOCK');
+                            fixedStockCount++;
+                        }
+                    }
+                    continue;
+                }
+                if (!isRealFilamentName(hp.name)) {
                     if (hp.stock === undefined || hp.stock === null) {
                         hp.stock = 0;
                         fixedStockCount++;
