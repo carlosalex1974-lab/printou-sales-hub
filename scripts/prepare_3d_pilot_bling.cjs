@@ -20,6 +20,13 @@ const MONGO_URI = checkupSrc.match(/const MONGO_URI = '([^']+)'/)[1];
 
 const DEPOSIT_ID = 14889156447;
 const VIRTUAL_3D_STOCK = 99;
+const CAT_3D_DECOR = 14942536; // Categoria dedicada "Decoracao e Organizacao 3D" (Shopee 101165 + TikTok 600299)
+const SHOPEE_3D_CUSTOM_FIELDS = [
+  { idCampoCustomizado: 14989552, valor: '370734724' },       // Bluetooth 3D Decor = Não
+  { idCampoCustomizado: 14989555, valor: 'Printou3D' },       // Modelo 3D Decor
+  { idCampoCustomizado: 14989558, valor: 'PrintouStudio3D' }, // Fabricante 3D Decor
+  { idCampoCustomizado: 14989561, valor: '000000000000' }     // Anatel 3D Decor
+];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const isRealFilamentName = (name) =>
@@ -116,7 +123,11 @@ function estimate3dPackage(title) {
     const desc = rawDesc.length >= 40
       ? rawDesc
       : `${title}\n\nPeça exclusiva produzida em impressão 3D de alta precisão pela PrintouStudio3D em PLA Premium.\n\n• Acabamento detalhado e resistente\n• Fabricação própria PrintouStudio3D\n• Envio seguro e bem embalado`;
-    const pictures = (mlItem.pictures || []).slice(0, 8).map(p => ({
+    // Filtra imagens < 320px para garantir compatibilidade 100% com TikTok Shop (>= 300x300) e Shopee 02
+    const pictures = (mlItem.pictures || []).filter(p => {
+      const [w, h] = String(p.size || '500x500').split('x').map(Number);
+      return w >= 320 && h >= 320;
+    }).slice(0, 8).map(p => ({
       link: String(p.secure_url || p.url || '').replace(/\.webp$/i, '.jpg')
     })).filter(p => p.link.startsWith('http'));
 
@@ -126,18 +137,8 @@ function estimate3dPackage(title) {
     const bSearch = await blingReq('GET', `/produtos?codigo=${encodeURIComponent(mlbId)}`, blingToken);
     await sleep(320);
     let existingId = bSearch.data?.data?.[0]?.id || item.inBling?.id || null;
-    let existingCatId = null;
 
-    if (existingId) {
-      const bGet = await blingReq('GET', `/produtos/${existingId}`, blingToken);
-      await sleep(320);
-      const cur = bGet.data?.data;
-      if (cur && cur.categoria?.id && Number(cur.categoria.id) !== 14323573) {
-        existingCatId = Number(cur.categoria.id);
-      }
-    }
-
-    // Montar ficha limpa 3D (ZERO campos ANATEL / ZERO categoria de filamento 14323573!)
+    // Montar ficha limpa 3D na categoria dedicada Decoracao e Organizacao 3D (14942536) + 4 campos exclusivos Shopee 02
     const blingPayload = {
       nome: title,
       codigo: mlbId,
@@ -153,6 +154,8 @@ function estimate3dPackage(title) {
       itensPorCaixa: 1,
       descricaoCurta: desc.slice(0, 1500),
       descricaoComplementar: desc,
+      categoria: { id: CAT_3D_DECOR },
+      camposCustomizados: SHOPEE_3D_CUSTOM_FIELDS,
       dimensoes: {
         largura: pkg.largura,
         altura: pkg.altura,
@@ -161,9 +164,6 @@ function estimate3dPackage(title) {
       },
       midia: pictures.length > 0 ? { imagens: { imagensURL: pictures, externas: pictures } } : undefined
     };
-    if (existingCatId) {
-      blingPayload.categoria = { id: existingCatId };
-    }
 
     let finalBlingId = existingId;
     let saveRes;
@@ -237,7 +237,7 @@ function estimate3dPackage(title) {
       price,
       pics: pictures.length,
       pkg,
-      catId: existingCatId,
+      catId: CAT_3D_DECOR,
       blingStockSet: stkRes.ok ? VIRTUAL_3D_STOCK : null,
       hubStock: 0,
       alwaysInStock3d: true,
