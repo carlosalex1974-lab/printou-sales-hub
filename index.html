@@ -46,6 +46,11 @@
     </script>
 
     <style>
+        html, body {
+            overflow-x: hidden;
+            max-width: 100%;
+        }
+
         body {
             background-color: #14141b;
             color: #FFFFFF;
@@ -327,13 +332,16 @@
 
         /* Painéis e Cards com gradiente obsidian e filete neon superior */
         html.boss .glass-panel {
-            position: relative;
             background: linear-gradient(180deg, rgba(13, 13, 18, 0.94) 0%, rgba(20, 20, 29, 0.94) 100%) !important;
             border: 1px solid var(--boss-border-strong) !important;
             box-shadow:
                 0 0 0 1px rgba(0, 255, 136, 0.04),
                 0 24px 60px rgba(0, 0, 0, 0.55) !important;
             backdrop-filter: blur(16px);
+        }
+
+        html.boss .glass-panel:not(.fixed):not(.absolute):not(.sticky) {
+            position: relative;
         }
 
         html.boss .glass-panel::before {
@@ -1342,7 +1350,7 @@
                     )}
 
                     {/* --- SIDEBAR --- */}
-                    <aside className={`w-64 glass-panel border-r border-brand-borderBg flex flex-col justify-between p-6 fixed lg:static inset-y-0 left-0 z-50 transform ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} lg:translate-x-0 transition-transform duration-300 ease-in-out`}>
+                    <aside className={`w-64 shrink-0 glass-panel border-r border-brand-borderBg flex flex-col justify-between p-6 fixed lg:relative inset-y-0 left-0 z-50 overflow-y-auto transform ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'} lg:translate-x-0 transition-transform duration-300 ease-in-out`}>
                         <div>
                             <div className="flex items-center justify-center mb-10">
                                 <img src="assets/logo.png" alt="Printou Logo" className="w-48 h-auto object-contain" />
@@ -1462,18 +1470,18 @@
                     </aside>
 
                     {/* --- CONTEÚDO PRINCIPAL --- */}
-                    <main className="flex-1 p-4 lg:p-8 overflow-y-auto w-full">
+                    <main className="flex-1 min-w-0 p-4 lg:p-8 overflow-y-auto w-full">
                         {/* Header Superior */}
                         <header className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 mb-8">
-                            <div className="flex items-center gap-3">
+                            <div className="flex items-start sm:items-center gap-3 w-full lg:w-auto min-w-0">
                                 <button 
                                     onClick={() => setIsSidebarOpen(true)}
-                                    className="lg:hidden p-2 bg-white/5 border border-white/10 hover:bg-white/10 text-white rounded-xl"
+                                    className="lg:hidden shrink-0 p-2 bg-white/5 border border-white/10 hover:bg-white/10 text-white rounded-xl"
                                 >
                                     <i data-lucide="menu" className="w-5 h-5"></i>
                                 </button>
-                                <div>
-                                    <div className="flex items-center gap-3 mb-1">
+                                <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2 sm:gap-3 mb-1">
                                         <span className="text-xs font-bold tracking-widest text-brand-orange uppercase">Operações</span>
                                         <span className="boss-status-pill">
                                             <span className="boss-status-dot"></span>
@@ -1578,13 +1586,13 @@
 
                         {/* Banner de aviso para itens pendentes */}
                         {products.filter(p => p.isPendingConfig).length > 0 && (
-                            <div className="mb-6 glass-panel border-rose-500/30 bg-rose-500/5 p-4 rounded-xl flex items-center justify-between text-rose-400 text-sm animate-pulse-once">
+                            <div className="mb-6 glass-panel border-rose-500/30 bg-rose-500/5 p-4 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-rose-400 text-sm animate-pulse-once">
                                 <span className="flex items-center gap-2 font-semibold">
                                     ⚠️ Você tem {products.filter(p => p.isPendingConfig).length} produto(s) importado(s) pendente(s) de configuração de custo/ficha técnica!
                                 </span>
                                 <button 
                                     onClick={() => setActiveTab('products')}
-                                    className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-4 py-1.5 rounded-lg text-xs"
+                                    className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-4 py-1.5 rounded-lg text-xs shrink-0"
                                 >
                                     Configurar Fichas
                                 </button>
@@ -1695,7 +1703,7 @@
                                 </h3>
 
                                 <form onSubmit={handleAddSale} className="space-y-4">
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                         <div>
                                             <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Canal de Venda</label>
                                             <select 
@@ -1717,7 +1725,7 @@
                                         />
                                     </div>
 
-                                    <div className="grid grid-cols-4 gap-4">
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                                 <div>
                                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">Qtd</label>
                                             <input 
