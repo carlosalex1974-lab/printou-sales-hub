@@ -475,6 +475,8 @@ app.post('/api/mutate', async (req, res) => {
                         updatedItem.stock = 0; // 3D nunca contabiliza estoque no Hub
                     } else if (updatedItem) {
                         const newSt = Math.max(0, parseInt(payload.stock) || 0);
+                        updatedItem.stock = newSt;
+                        updatedItem.manualStockUpdatedAt = new Date().toISOString();
                         syncStockToBling(updatedItem, newSt, null, 'MANUAL-HUB-EDIT').catch(() => {});
                     }
                 }
@@ -642,6 +644,7 @@ app.post('/api/data', async (req, res) => {
                 ...cp,
                 ...inc,
                 stock: cp.stock !== undefined ? cp.stock : inc.stock,
+                manualStockUpdatedAt: cp.manualStockUpdatedAt || inc.manualStockUpdatedAt,
                 externalIds: Array.from(new Set([...(cp.externalIds || []), ...(inc.externalIds || [])]))
             };
         });
@@ -4285,7 +4288,7 @@ async function runSystemGuardianAudit() {
         if (mlToken && idArr.length > 0) {
             for (let i = 0; i < idArr.length; i += 20) {
                 const batch = idArr.slice(i, i + 20);
-                const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}&attributes=id,title,available_quantity,status`, {
+                const r = await fetch(`https://api.mercadolibre.com/items?ids=${batch.join(',')}&attributes=id,title,available_quantity,status,sub_status,last_updated`, {
                     headers: { 'Authorization': `Bearer ${mlToken}` }
                 });
                 if (r.ok) {
@@ -4297,7 +4300,7 @@ async function runSystemGuardianAudit() {
                     // Fallback item-a-item quando um lote retorna 403/erro (zero pontos cegos no ML)
                     for (const singleId of batch) {
                         try {
-                            const sr = await fetch(`https://api.mercadolibre.com/items/${singleId}?attributes=id,title,available_quantity,status`, {
+                            const sr = await fetch(`https://api.mercadolibre.com/items/${singleId}?attributes=id,title,available_quantity,status,sub_status,last_updated`, {
                                 headers: { 'Authorization': `Bearer ${mlToken}` }
                             });
                             if (sr.ok) {
@@ -4368,15 +4371,34 @@ async function runSystemGuardianAudit() {
                     continue;
                 }
                 const cIds = Array.from(new Set([hp.id, hp.sku, ...(hp.externalIds || [])].filter(id => String(id || '').startsWith('MLB'))));
-                const activeMatches = cIds.map(id => mlMap.get(id)).filter(it => it && it.status === 'active');
+                const mlItems = cIds.map(id => mlMap.get(id)).filter(Boolean);
+                const activeMatches = mlItems.filter(it => it.status === 'active');
+                const pausedWithStock = mlItems.filter(it => it.status === 'paused' && (parseInt(it.available_quantity) || 0) > 0);
+
+                const latestMlUpdatedMs = mlItems.reduce((mx, it) => {
+                    const t = Date.parse(it.last_updated || '');
+                    return Number.isFinite(t) && t > mx ? t : mx;
+                }, 0);
+                const manualUpdatedMs = Date.parse(hp.manualStockUpdatedAt || '') || 0;
+                const hasNewerManualStock = manualUpdatedMs > 0 && manualUpdatedMs > latestMlUpdatedMs && (Number(hp.stock) || 0) > 0;
 
                 let targetStock = null;
                 if (activeMatches.length > 0) {
-                    const primaryMatch = activeMatches.find(it => it.id === hp.sku || it.id === hp.id);
+                    const primaryMatch = activeMatches.find(it => it.id === hp.sku) || activeMatches.find(it => it.id === hp.id);
                     targetStock = primaryMatch
                         ? (parseInt(primaryMatch.available_quantity) || 0)
                         : Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0));
-                } else if (cIds.some(id => mlMap.has(id))) {
+                } else if (pausedWithStock.length > 0) {
+                    // Anúncio pausado pelo vendedor mas COM estoque > 0 no ML: preserva o saldo real sem zerar Hub/Bling!
+                    const primaryPaused = pausedWithStock.find(it => it.id === hp.sku) || pausedWithStock.find(it => it.id === hp.id);
+                    targetStock = primaryPaused
+                        ? (parseInt(primaryPaused.available_quantity) || 0)
+                        : Math.min(...pausedWithStock.map(it => parseInt(it.available_quantity) || 0));
+                } else if (hasNewerManualStock) {
+                    // Reposição manual no Hub mais recente que a última atualização do ML pausado/zerado: preserva Hub e alinha Bling!
+                    targetStock = Math.max(0, parseInt(hp.stock) || 0);
+                    details.push(`⚠️ [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 36)}" tem ${targetStock} un no Hub/Bling (reposição manual recente), mas está PAUSADO no ML — reative no Mercado Livre!`);
+                } else if (mlItems.length > 0) {
                     targetStock = 0;
                 }
 
@@ -4386,9 +4408,9 @@ async function runSystemGuardianAudit() {
                     const blingDiff = blingIdNum && blingStockMap.has(blingIdNum) && blingStockMap.get(blingIdNum) !== targetStock;
 
                     if (hubDiff || blingDiff) {
-                        details.push(`📦 Estoque Hub + Bling alinhados ao ML [${hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingIdNum && blingStockMap.has(blingIdNum) ? blingStockMap.get(blingIdNum) : '?'}→${targetStock} un`);
+                        details.push(`📦 Estoque Hub + Bling alinhados [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingIdNum && blingStockMap.has(blingIdNum) ? blingStockMap.get(blingIdNum) : '?'}→${targetStock} un`);
                         hp.stock = targetStock;
-                        if (blingToken) await syncStockToBling(hp, targetStock, blingToken, 'GUARDIAN-ML-SYNC');
+                        if (blingToken) await syncStockToBling(hp, targetStock, blingToken, hasNewerManualStock ? 'GUARDIAN-MANUAL-PRESERVE' : 'GUARDIAN-ML-SYNC');
                         fixedStockCount++;
                     }
                 }
