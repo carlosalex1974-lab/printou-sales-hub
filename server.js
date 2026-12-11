@@ -350,8 +350,13 @@ async function syncStockToBling(product, newSt, blingTokenOverride = null, sourc
         const blingToken = blingTokenOverride || await getBlingValidAccessToken().catch(() => null);
         if (!blingToken) return false;
 
-        let blingId = product.blingId;
-        if (!blingId) {
+        const targetBlingIds = Array.from(new Set(
+            [product.blingId, ...(Array.isArray(product.blingIds) ? product.blingIds : [])]
+                .map(id => Number(id))
+                .filter(id => Number.isFinite(id) && id > 0)
+        ));
+
+        if (targetBlingIds.length === 0) {
             const sku = String(product.sku || product.id || '').trim().toUpperCase();
             if (!sku) return false;
             const sr = await fetch(`https://api.bling.com.br/Api/v3/produtos?codigo=${encodeURIComponent(sku)}`, {
@@ -359,29 +364,46 @@ async function syncStockToBling(product, newSt, blingTokenOverride = null, sourc
             }).catch(() => null);
             if (sr && sr.ok) {
                 const sd = await sr.json();
-                blingId = sd?.data?.[0]?.id || null;
-                if (blingId) product.blingId = blingId;
+                const foundId = Number(sd?.data?.[0]?.id) || null;
+                if (foundId) {
+                    product.blingId = foundId;
+                    targetBlingIds.push(foundId);
+                }
             }
         }
-        if (!blingId) return false;
+        if (targetBlingIds.length === 0) return false;
 
-        const r = await fetch('https://api.bling.com.br/Api/v3/estoques', {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${blingToken}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                produto: { id: blingId },
-                deposito: { id: BLING_DEFAULT_DEPOSIT_ID },
-                operacao: 'B',
-                quantidade: Math.max(0, parseInt(newSt) || 0),
-                observacoes: `Printou Sales Hub (${sourceReason})`
-            })
-        }).catch(() => null);
+        const safeQty = Math.max(0, parseInt(newSt) || 0);
+        let anyOk = false;
 
-        if (r && r.ok) {
-            console.log(`[PROPAGATE-STOCK-BLING] (${sourceReason}) Produto ${product.sku || product.id} (Bling #${blingId}) atualizado para ${newSt} un.`);
-            return true;
+        for (let idx = 0; idx < targetBlingIds.length; idx++) {
+            const bid = targetBlingIds[idx];
+            if (idx > 0) await new Promise(res => setTimeout(res, 380));
+
+            const sendOnce = () => fetch('https://api.bling.com.br/Api/v3/estoques', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${blingToken}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    produto: { id: bid },
+                    deposito: { id: BLING_DEFAULT_DEPOSIT_ID },
+                    operacao: 'B',
+                    quantidade: safeQty,
+                    observacoes: `Printou Sales Hub (${sourceReason})`
+                })
+            }).catch(() => null);
+
+            let r = await sendOnce();
+            if (r && r.status === 429) {
+                await new Promise(res => setTimeout(res, 1100));
+                r = await sendOnce();
+            }
+
+            if (r && r.ok) {
+                anyOk = true;
+                console.log(`[PROPAGATE-STOCK-BLING] (${sourceReason}) Produto ${product.sku || product.id} (Bling #${bid}) atualizado para ${safeQty} un.`);
+            }
         }
-        return false;
+        return anyOk;
     } catch (e) {
         console.error('[PROPAGATE-STOCK-BLING ERROR]:', e.message);
         return false;
@@ -644,6 +666,8 @@ app.post('/api/data', async (req, res) => {
                 ...cp,
                 ...inc,
                 stock: cp.stock !== undefined ? cp.stock : inc.stock,
+                blingId: cp.blingId || inc.blingId,
+                blingIds: Array.from(new Set([...(cp.blingIds || []), ...(inc.blingIds || [])].map(Number).filter(n => Number.isFinite(n) && n > 0))),
                 manualStockUpdatedAt: cp.manualStockUpdatedAt || inc.manualStockUpdatedAt,
                 externalIds: Array.from(new Set([...(cp.externalIds || []), ...(inc.externalIds || [])]))
             };
@@ -855,7 +879,7 @@ app.post('/api/webhooks/:provider', async (req, res) => {
             }
 
             // Buscar dados do item na API (Não bloqueia por PolicyAgent, pois é 1 item específico)
-            const itemRes = await fetch(`https://api.mercadolibre.com/items/${mlbId}?attributes=id,title,price,available_quantity,pictures,seller_custom_field`, {
+            const itemRes = await fetch(`https://api.mercadolibre.com/items/${mlbId}?attributes=id,title,price,available_quantity,pictures,seller_custom_field,status,sub_status,last_updated`, {
                 headers: { 'Authorization': `Bearer ${accessToken}` }
             });
 
@@ -865,26 +889,64 @@ app.post('/api/webhooks/:provider', async (req, res) => {
             }
 
             const itemData = await itemRes.json();
-            const localProductIndex = db.products.findIndex(p => p.id === mlbId || (p.externalIds && p.externalIds.includes(mlbId)));
+            const localProductIndex = db.products.findIndex(p => p.id === mlbId || p.sku === mlbId || (p.externalIds && p.externalIds.includes(mlbId)));
             let logMsg = '';
 
             if (localProductIndex >= 0) {
                 const existingProduct = db.products[localProductIndex];
                 
-                // Regra: Atualiza estoque via ML apenas para produtos finais (resale)
-                if (existingProduct.type === 'resale') {
-                    const oldStock = existingProduct.stock || 0;
-                    existingProduct.stock = itemData.available_quantity;
-                    existingProduct.price = itemData.price;
-                    
-                    if (oldStock !== itemData.available_quantity) {
-                        logMsg = `[WEBHOOK] Estoque do produto final "${itemData.title}" atualizado via ML: de ${oldStock} para ${itemData.available_quantity}.`;
-                        propagateStockToAllFronts(existingProduct, db, 'WEBHOOK-ML-ITEM', mlbId).catch(() => {});
+                // Regra: Atualiza estoque via ML apenas para filamentos reais (nunca 3D e nunca via anúncio encerrado/inativo)
+                if (!is3dPrintedProduct(existingProduct) && isRealFilamentName(existingProduct.name)) {
+                    const itemStatus = String(itemData.status || '').toLowerCase();
+                    if (itemStatus === 'closed' || itemStatus === 'inactive' || itemStatus === 'under_review') {
+                        logMsg = `[WEBHOOK] Ignorando item ${mlbId} (${itemStatus}) para "${existingProduct.name}" — anúncio inativo/encerrado não sobrescreve estoque.`;
                     } else {
-                        logMsg = `[WEBHOOK] Produto final "${itemData.title}" verificado (Sem mudança de estoque).`;
+                        let effectiveQty = parseInt(itemData.available_quantity) || 0;
+                        let skipStockUpdate = false;
+
+                        // Proteção contra anúncio gêmeo pausado/zerado sobrescrever irmão ativo no ML
+                        if (effectiveQty === 0) {
+                            const siblingIds = Array.from(new Set([existingProduct.id, existingProduct.sku, ...(existingProduct.externalIds || [])]
+                                .filter(id => String(id || '').startsWith('MLB') && id !== mlbId)));
+                            for (const sibId of siblingIds) {
+                                try {
+                                    const sibRes = await fetch(`https://api.mercadolibre.com/items/${sibId}?attributes=id,status,available_quantity`, {
+                                        headers: { 'Authorization': `Bearer ${accessToken}` }
+                                    });
+                                    if (sibRes.ok) {
+                                        const sib = await sibRes.json();
+                                        if (sib.status === 'active' && (parseInt(sib.available_quantity) || 0) > 0) {
+                                            effectiveQty = parseInt(sib.available_quantity) || 0;
+                                            logMsg = `[WEBHOOK] Item ${mlbId} veio com 0, mas irmão ativo ${sibId} tem ${effectiveQty} un — preservando estoque de "${existingProduct.name}".`;
+                                            break;
+                                        }
+                                    }
+                                } catch {}
+                            }
+                            // Proteção contra reposição manual mais recente no Hub
+                            const mlUpdMs = Date.parse(itemData.last_updated || '') || 0;
+                            const manMs = Date.parse(existingProduct.manualStockUpdatedAt || '') || 0;
+                            if (effectiveQty === 0 && manMs > 0 && manMs > mlUpdMs && (Number(existingProduct.stock) || 0) > 0) {
+                                skipStockUpdate = true;
+                                logMsg = `[WEBHOOK] Ignorando zeramento de ${mlbId} para "${existingProduct.name}" — reposição manual recente (${existingProduct.stock} un) preservada.`;
+                            }
+                        }
+
+                        if (!skipStockUpdate) {
+                            const oldStock = existingProduct.stock || 0;
+                            existingProduct.stock = effectiveQty;
+                            if (itemStatus === 'active' && itemData.price) existingProduct.price = itemData.price;
+                            
+                            if (oldStock !== effectiveQty) {
+                                logMsg = logMsg || `[WEBHOOK] Estoque do produto final "${itemData.title}" atualizado via ML: de ${oldStock} para ${effectiveQty}.`;
+                                propagateStockToAllFronts(existingProduct, db, 'WEBHOOK-ML-ITEM', mlbId).catch(() => {});
+                            } else {
+                                logMsg = logMsg || `[WEBHOOK] Produto final "${itemData.title}" verificado (Sem mudança de estoque: ${effectiveQty} un).`;
+                            }
+                        }
                     }
                 } else {
-                    logMsg = `[WEBHOOK] Ignorando atualização de estoque para o produto impresso 3D "${existingProduct.name}" (ML: ${mlbId}).`;
+                    logMsg = `[WEBHOOK] Ignorando atualização de estoque para o produto impresso 3D/não-filamento "${existingProduct.name}" (ML: ${mlbId}).`;
                 }
             } else {
                 // Cria novo produto final (resale)
@@ -4312,19 +4374,21 @@ async function runSystemGuardianAudit() {
                 }
             }
 
-            // Consultar saldos reais no Bling ERP (em lotes de 50) para Filamentos Reais + Produtos 3D alwaysInStock3d
+            // Consultar saldos reais no Bling ERP (em lotes de 50) para Filamentos Reais (principal + gêmeos) + Produtos 3D alwaysInStock3d
             const blingStockMap = new Map();
             if (blingToken) {
                 const blingIdsToQuery = Array.from(new Set(
                     (db.products || [])
-                        .filter(p => p.blingId && (
+                        .filter(p => (p.blingId || (Array.isArray(p.blingIds) && p.blingIds.length > 0)) && (
                             (!is3dPrintedProduct(p) && isRealFilamentName(p.name)) ||
                             (is3dPrintedProduct(p) && p.alwaysInStock3d === true && !isRealFilamentName(p.name))
                         ))
-                        .map(p => Number(p.blingId))
+                        .flatMap(p => [p.blingId, ...(Array.isArray(p.blingIds) ? p.blingIds : [])])
+                        .map(id => Number(id))
                         .filter(id => Number.isFinite(id) && id > 0)
                 ));
                 for (let i = 0; i < blingIdsToQuery.length; i += 50) {
+                    if (i > 0) await new Promise(res => setTimeout(res, 360));
                     const chunk = blingIdsToQuery.slice(i, i + 50);
                     const qs = chunk.map(id => `idsProdutos[]=${id}`).join('&');
                     try {
@@ -4404,11 +4468,18 @@ async function runSystemGuardianAudit() {
 
                 if (targetStock !== null) {
                     const hubDiff = Number(hp.stock) !== targetStock;
-                    const blingIdNum = hp.blingId ? Number(hp.blingId) : null;
-                    const blingDiff = blingIdNum && blingStockMap.has(blingIdNum) && blingStockMap.get(blingIdNum) !== targetStock;
+                    const allProdBlingIds = Array.from(new Set(
+                        [hp.blingId, ...(Array.isArray(hp.blingIds) ? hp.blingIds : [])]
+                            .map(id => Number(id))
+                            .filter(id => Number.isFinite(id) && id > 0)
+                    ));
+                    const blingDiff = allProdBlingIds.some(bid => blingStockMap.has(bid) && blingStockMap.get(bid) !== targetStock);
 
                     if (hubDiff || blingDiff) {
-                        details.push(`📦 Estoque Hub + Bling alinhados [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingIdNum && blingStockMap.has(blingIdNum) ? blingStockMap.get(blingIdNum) : '?'}→${targetStock} un`);
+                        const blingSummary = allProdBlingIds.length > 0
+                            ? allProdBlingIds.map(bid => (blingStockMap.has(bid) ? blingStockMap.get(bid) : '?')).join('/')
+                            : '?';
+                        details.push(`📦 Estoque Hub + Bling alinhados [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingSummary}→${targetStock} un`);
                         hp.stock = targetStock;
                         if (blingToken) await syncStockToBling(hp, targetStock, blingToken, hasNewerManualStock ? 'GUARDIAN-MANUAL-PRESERVE' : 'GUARDIAN-ML-SYNC');
                         fixedStockCount++;
