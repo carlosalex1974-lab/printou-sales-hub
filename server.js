@@ -901,7 +901,8 @@ app.post('/api/webhooks/:provider', async (req, res) => {
                     if (itemStatus === 'closed' || itemStatus === 'inactive' || itemStatus === 'under_review') {
                         logMsg = `[WEBHOOK] Ignorando item ${mlbId} (${itemStatus}) para "${existingProduct.name}" — anúncio inativo/encerrado não sobrescreve estoque.`;
                     } else {
-                        let effectiveQty = parseInt(itemData.available_quantity) || 0;
+                        // Anúncio PAUSADO no ML nunca ressuscita estoque no Hub/Bling (trata como 0, exceto se houver irmão active ou edição manual mais recente)
+                        let effectiveQty = itemStatus === 'paused' ? 0 : (parseInt(itemData.available_quantity) || 0);
                         let skipStockUpdate = false;
 
                         // Proteção contra anúncio gêmeo pausado/zerado sobrescrever irmão ativo no ML
@@ -4442,42 +4443,68 @@ async function runSystemGuardianAudit() {
                 const cIds = Array.from(new Set([hp.id, hp.sku, ...(hp.externalIds || [])].filter(id => String(id || '').startsWith('MLB'))));
                 const mlItems = cIds.map(id => mlMap.get(id)).filter(Boolean);
                 const activeMatches = mlItems.filter(it => it.status === 'active');
-                const pausedWithStock = mlItems.filter(it => it.status === 'paused' && (parseInt(it.available_quantity) || 0) > 0);
 
                 const latestMlUpdatedMs = mlItems.reduce((mx, it) => {
                     const t = Date.parse(it.last_updated || '');
                     return Number.isFinite(t) && t > mx ? t : mx;
                 }, 0);
                 const manualUpdatedMs = Date.parse(hp.manualStockUpdatedAt || '') || 0;
-                const hasNewerManualStock = manualUpdatedMs > 0 && manualUpdatedMs > latestMlUpdatedMs && (Number(hp.stock) || 0) > 0;
+                // Respeita qualquer edição manual no Hub mais recente que o ML (inclusive zerar para 0!)
+                const hasNewerManualStock = manualUpdatedMs > 0 && manualUpdatedMs > latestMlUpdatedMs;
+
+                // Verifica se houve venda paga recente no TikTok/Shopee DEPOIS da última atualização do ML
+                // (como o ML é somente leitura, o ML pode estar desatualizado para cima — nunca ressuscitar estoque!)
+                const prodIdSet = new Set([hp.id, hp.sku, ...(hp.externalIds || [])].filter(Boolean));
+                let latestNonMlSaleMs = 0;
+                for (const s of (db.sales || [])) {
+                    if (s.status !== 'Cancelado' && (s.channelId === 'tiktok' || s.channelId === 'shopee') && prodIdSet.has(s.productId)) {
+                        const t = Date.parse(s.date || '');
+                        if (Number.isFinite(t) && t > latestNonMlSaleMs) latestNonMlSaleMs = t;
+                    }
+                }
+                const hasNewerNonMlSale = latestNonMlSaleMs > 0 && latestNonMlSaleMs > latestMlUpdatedMs;
+
+                const allProdBlingIds = Array.from(new Set(
+                    [hp.blingId, ...(Array.isArray(hp.blingIds) ? hp.blingIds : [])]
+                        .map(id => Number(id))
+                        .filter(id => Number.isFinite(id) && id > 0)
+                ));
+                const knownBlingBalances = allProdBlingIds.filter(bid => blingStockMap.has(bid)).map(bid => blingStockMap.get(bid));
+                const minBlingStock = knownBlingBalances.length > 0 ? Math.min(...knownBlingBalances) : null;
 
                 let targetStock = null;
-                if (activeMatches.length > 0) {
+                let syncReason = 'GUARDIAN-ML-SYNC';
+
+                if (hasNewerManualStock) {
+                    // Edição manual mais recente no Hub (ex: zerar para 0 ou repor 10) tem prioridade absoluta sobre ML desatualizado
+                    targetStock = Math.max(0, parseInt(hp.stock) || 0);
+                    syncReason = 'GUARDIAN-MANUAL-PRESERVE';
+                    if (activeMatches.length === 0 && targetStock > 0) {
+                        details.push(`⚠️ [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 36)}" tem ${targetStock} un no Hub/Bling (edição manual), mas está PAUSADO no ML — reative no ML!`);
+                    }
+                } else if (activeMatches.length > 0) {
                     const primaryMatch = activeMatches.find(it => it.id === hp.sku) || activeMatches.find(it => it.id === hp.id);
-                    targetStock = primaryMatch
+                    const mlQty = primaryMatch
                         ? (parseInt(primaryMatch.available_quantity) || 0)
                         : Math.min(...activeMatches.map(it => parseInt(it.available_quantity) || 0));
-                } else if (pausedWithStock.length > 0) {
-                    // Anúncio pausado pelo vendedor mas COM estoque > 0 no ML: preserva o saldo real sem zerar Hub/Bling!
-                    const primaryPaused = pausedWithStock.find(it => it.id === hp.sku) || pausedWithStock.find(it => it.id === hp.id);
-                    targetStock = primaryPaused
-                        ? (parseInt(primaryPaused.available_quantity) || 0)
-                        : Math.min(...pausedWithStock.map(it => parseInt(it.available_quantity) || 0));
-                } else if (hasNewerManualStock) {
-                    // Reposição manual no Hub mais recente que a última atualização do ML pausado/zerado: preserva Hub e alinha Bling!
-                    targetStock = Math.max(0, parseInt(hp.stock) || 0);
-                    details.push(`⚠️ [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 36)}" tem ${targetStock} un no Hub/Bling (reposição manual recente), mas está PAUSADO no ML — reative no Mercado Livre!`);
+
+                    if (hasNewerNonMlSale) {
+                        // Venda recente no TikTok/Shopee após última atualização do ML: NUNCA aumentar Bling/Hub com saldo antigo do ML!
+                        const currentSafe = minBlingStock !== null ? Math.min(Number(hp.stock) || 0, minBlingStock) : (Number(hp.stock) || 0);
+                        targetStock = Math.min(mlQty, Math.max(0, currentSafe));
+                        syncReason = 'GUARDIAN-TIKTOK-PROTECT';
+                    } else {
+                        targetStock = mlQty;
+                    }
                 } else if (mlItems.length > 0) {
+                    // TODOS os anúncios no ML estão pausados/inativos/encerrados:
+                    // REGRA DE SEGURANÇA: NUNCA ressuscitar estoque a partir de anúncio PAUSADO no ML!
+                    // Sempre zera Hub e Bling se algum ainda estiver > 0 (ou mantém 0).
                     targetStock = 0;
                 }
 
                 if (targetStock !== null) {
                     const hubDiff = Number(hp.stock) !== targetStock;
-                    const allProdBlingIds = Array.from(new Set(
-                        [hp.blingId, ...(Array.isArray(hp.blingIds) ? hp.blingIds : [])]
-                            .map(id => Number(id))
-                            .filter(id => Number.isFinite(id) && id > 0)
-                    ));
                     const blingDiff = allProdBlingIds.some(bid => blingStockMap.has(bid) && blingStockMap.get(bid) !== targetStock);
 
                     if (hubDiff || blingDiff) {
@@ -4486,7 +4513,7 @@ async function runSystemGuardianAudit() {
                             : '?';
                         details.push(`📦 Estoque Hub + Bling alinhados [${hp.sku || hp.id}] "${(hp.name || '').slice(0, 38)}": Hub ${hp.stock}→${targetStock} | Bling ${blingSummary}→${targetStock} un`);
                         hp.stock = targetStock;
-                        if (blingToken) await syncStockToBling(hp, targetStock, blingToken, hasNewerManualStock ? 'GUARDIAN-MANUAL-PRESERVE' : 'GUARDIAN-ML-SYNC');
+                        if (blingToken) await syncStockToBling(hp, targetStock, blingToken, syncReason);
                         fixedStockCount++;
                     }
                 }
