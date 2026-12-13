@@ -4416,12 +4416,17 @@ async function runSystemGuardianAudit() {
                         hp.stock = 0;
                         fixedStockCount++;
                     }
-                    if (blingToken && hp.alwaysInStock3d === true && hp.blingId && !isRealFilamentName(hp.name)) {
-                        const bidNum = Number(hp.blingId);
-                        const curBling3d = blingStockMap.has(bidNum) ? blingStockMap.get(bidNum) : null;
-                        if (curBling3d !== null && curBling3d < THREED_ALWAYS_IN_STOCK_QTY) {
-                            details.push(`🖨️ Vitrine 3D reposta no Bling [${hp.id}] "${(hp.name || '').slice(0, 38)}": ${curBling3d}→${THREED_ALWAYS_IN_STOCK_QTY} un (Hub=0)`);
-                            await syncStockToBling(hp, THREED_ALWAYS_IN_STOCK_QTY, blingToken, 'GUARDIAN-3D-ALWAYS-IN-STOCK');
+                    if (blingToken && hp.alwaysInStock3d === true && !isRealFilamentName(hp.name)) {
+                        const all3dBids = Array.from(new Set(
+                            [hp.blingId, ...(Array.isArray(hp.blingIds) ? hp.blingIds : [])]
+                                .map(id => Number(id))
+                                .filter(id => Number.isFinite(id) && id > 0)
+                        ));
+                        const low3dBids = all3dBids.filter(bid => blingStockMap.has(bid) && blingStockMap.get(bid) < THREED_ALWAYS_IN_STOCK_QTY);
+                        if (low3dBids.length > 0) {
+                            const curList = low3dBids.map(bid => blingStockMap.get(bid)).join('/');
+                            details.push(`🖨️ Vitrine 3D reposta no Bling [${hp.id}] "${(hp.name || '').slice(0, 38)}" (${low3dBids.length} item(ns)): ${curList}→${THREED_ALWAYS_IN_STOCK_QTY} un (Hub=0)`);
+                            await syncStockToBling({ ...hp, blingId: low3dBids[0], blingIds: low3dBids }, THREED_ALWAYS_IN_STOCK_QTY, blingToken, 'GUARDIAN-3D-ALWAYS-IN-STOCK');
                             fixedStockCount++;
                         }
                     }
