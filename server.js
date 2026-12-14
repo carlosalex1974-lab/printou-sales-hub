@@ -3092,15 +3092,19 @@ async function syncBlingOrdersCore() {
                     console.error("[BLING SYNC] Erro ao buscar itens do pedido:", e.message);
                 }
 
-                // Helper para localizar produto no catálogo por SKU ou Descrição
+                // Helper para localizar produto no catálogo por SKU (incluindo espelhos -SH) ou Descrição
                 const resolveCatalogProduct = (sku, desc) => {
                     let found = null;
-                    if (sku) {
-                        found = db.products.find(p =>
-                            ((p.id === sku) || (p.externalIds && p.externalIds.includes(sku))) && (p.stock > 0)
-                        ) || db.products.find(p =>
-                            (p.id === sku) || (p.externalIds && p.externalIds.includes(sku))
+                    const rawSku = String(sku || '').trim();
+                    const cleanSku = rawSku.replace(/-SH$/i, '');
+                    if (cleanSku) {
+                        const matchSku = (p) => (
+                            p.id === cleanSku || p.sku === cleanSku ||
+                            p.id === rawSku || p.sku === rawSku ||
+                            (p.externalIds && (p.externalIds.includes(cleanSku) || p.externalIds.includes(rawSku)))
                         );
+                        found = db.products.find(p => matchSku(p) && (p.stock > 0))
+                            || db.products.find(p => matchSku(p));
                     }
                     if (!found && desc) {
                         found = db.products.find(p =>
@@ -3116,7 +3120,8 @@ async function syncBlingOrdersCore() {
 
                 if (!matchedProd && (orderItems[0]?.descricao || itemDesc)) {
                     const baseDesc = orderItems[0]?.descricao || itemDesc;
-                    const is3d = baseDesc.toLowerCase().includes('natal') || baseDesc.toLowerCase().includes('noel') || baseDesc.toLowerCase().includes('decor') || baseDesc.toLowerCase().includes('vaso');
+                    const isPartOrResale = /\b(placa\s+base|hotend|bico|mesa\s+impressora|pei\b|etiquetas\s+tag|nfc213|\bnfc\b)\b/i.test(baseDesc);
+                    const is3d = !isRealFilamentName(baseDesc) && !isPartOrResale;
                     matchedProd = {
                         id: itemSku || ('ITEM-' + Date.now().toString().slice(-6)),
                         name: baseDesc,
@@ -3149,7 +3154,7 @@ async function syncBlingOrdersCore() {
                         // E se estiver marcado como alwaysInStock3d, repõe automaticamente para 99 un no Bling (Shopee/TikTok)!
                         if (is3dPrintedProduct(targetProd)) {
                             targetProd.stock = 0;
-                            if (targetProd.alwaysInStock3d && targetProd.blingId && !isRealFilamentName(targetProd.name)) {
+                            if (targetProd.alwaysInStock3d && (targetProd.blingId || (targetProd.blingIds && targetProd.blingIds.length > 0)) && !isRealFilamentName(targetProd.name)) {
                                 syncStockToBling(targetProd, THREED_ALWAYS_IN_STOCK_QTY, accessToken, `BLING-ORDER-3D-REFILL-${channelId.toUpperCase()}`).catch(() => {});
                             }
                             continue;
@@ -3166,6 +3171,8 @@ async function syncBlingOrdersCore() {
                                     type: 'info',
                                     message: `📦 [${channelId.toUpperCase()}] Estoque atualizado: -${deductQty} un de "${targetProd.name}" (Restam ${targetProd.stock} un).`
                                 });
+                                // Propaga novo saldo para todos os blingIds (incluindo espelho -SH da Shopee 02 e variação do TikTok)
+                                syncStockToBling(targetProd, targetProd.stock, accessToken, `BLING-ORDER-${channelId.toUpperCase()}`).catch(() => {});
                             }
                         }
                     }
